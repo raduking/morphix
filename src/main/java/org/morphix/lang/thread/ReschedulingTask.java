@@ -283,12 +283,10 @@ public class ReschedulingTask implements AutoCloseable {
 	 */
 	private boolean cancelScheduledTask() {
 		ScheduledFuture<?> taskToCancel = scheduledTask.getAndSet(null);
-		boolean cancelled = true;
 		if (null != taskToCancel) {
-			cancelled = cancel(taskToCancel);
+			return cancel(taskToCancel);
 		}
-		reconcileSchedule();
-		return cancelled;
+		return true;
 	}
 
 	/**
@@ -334,23 +332,6 @@ public class ReschedulingTask implements AutoCloseable {
 	}
 
 	/**
-	 * If the task is enabled but has no pending {@link #scheduledTask}, transitions to {@link State#DISABLED}.
-	 */
-	private void reconcileSchedule() {
-		if (!isEnabled()) {
-			return;
-		}
-		ScheduledFuture<?> tracked = scheduledTask.get();
-		if (isDone(tracked)) {
-			scheduledTask.compareAndSet(tracked, null);
-		}
-		if (isNotScheduled()) {
-			logger.debug("[{}] Enabled with no pending schedule; disabling.", name);
-			state.compareAndSet(State.ENABLED, State.DISABLED);
-		}
-	}
-
-	/**
 	 * Schedules the next execution based on the delay provided by the {@link #nextDelaySupplier}.
 	 */
 	@SuppressWarnings("resource")
@@ -379,7 +360,6 @@ public class ReschedulingTask implements AutoCloseable {
 					logger.debug("[{}] New task was already scheduled, cancelling not needed.", name);
 				}
 			}
-			reconcileSchedule();
 		} else {
 			logger.debug("[{}] Task was disabled during scheduling. Cancelling immediate orphan.", name);
 			cancel(newTask);

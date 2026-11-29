@@ -598,10 +598,12 @@ class ReschedulingTaskTest {
 					.build();
 
 			assertThat(task.isScheduled(), is(false));
+			assertThat(task.isNotScheduled(), is(true));
 
 			task.enable();
 
 			assertThat(task.isScheduled(), is(true));
+			assertThat(task.isNotScheduled(), is(false));
 
 			latch.await(1, TimeUnit.SECONDS);
 
@@ -610,6 +612,7 @@ class ReschedulingTaskTest {
 			task.disable();
 
 			assertThat(task.isScheduled(), is(false));
+			assertThat(task.isNotScheduled(), is(true));
 		}
 
 		@Test
@@ -1623,34 +1626,67 @@ class ReschedulingTaskTest {
 			verify(logger).error("[{}] Error during task execution.", TASK_NAME, exception);
 		}
 
-		@Test
-		@SuppressWarnings("resource")
-		void shouldLogWhenReconcileDisablesBecauseNoPendingSchedule() throws Exception {
-			ScheduledFuture<?> scheduledFuture = mock(ScheduledFuture.class);
-			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
-			doReturn(scheduledFuture).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
-			doReturn(true).when(scheduledFuture).cancel(anyBoolean());
-			LoggerAdapter logger = mock(LoggerAdapter.class);
-
-			ReschedulingTask task = ReschedulingTask.builder()
-					.name(TASK_NAME)
-					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
-					.task(Runnables.doNothing())
-					.nextDelay(() -> DELAY)
-					.logger(logger)
-					.build();
-			task.enable();
-
-			Method cancelScheduledTaskMethod = Methods.getOneDeclared("cancelScheduledTask", ReschedulingTask.class);
-			Methods.IgnoreAccess.invoke(cancelScheduledTaskMethod, task);
-
-			verify(logger).debug("[{}] Enabled with no pending schedule; disabling.", TASK_NAME);
-		}
-
 	}
 
 	@Nested
 	class ConcurrentSchedulingTests {
+
+		@Test
+		@SuppressWarnings("resource")
+		void shouldKeepConcurrentEnableWhenPreviousDisableFinishesCancellation() throws Exception {
+			CountDownLatch cancellationStarted = new CountDownLatch(1);
+			CountDownLatch finishCancellation = new CountDownLatch(1);
+			CountDownLatch refreshStarted = new CountDownLatch(1);
+			CountDownLatch finishRefresh = new CountDownLatch(1);
+			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
+			ScheduledFuture<?> firstFuture = mock(ScheduledFuture.class);
+			ScheduledFuture<?> nextFuture = mock(ScheduledFuture.class);
+			doReturn(firstFuture).doReturn(nextFuture).when(scheduledExecutor)
+					.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+			doAnswer(invocation -> {
+				cancellationStarted.countDown();
+				assertThat(finishCancellation.await(5, TimeUnit.SECONDS), is(true));
+				return true;
+			}).when(firstFuture).cancel(anyBoolean());
+			AtomicInteger executions = new AtomicInteger();
+			Runnable refresh = mock(Runnable.class);
+			doAnswer(invocation -> {
+				if (executions.incrementAndGet() == 2) {
+					refreshStarted.countDown();
+					assertThat(finishRefresh.await(5, TimeUnit.SECONDS), is(true));
+				}
+				return null;
+			}).when(refresh).run();
+			ReschedulingTask task = ReschedulingTask.builder()
+					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
+					.task(refresh)
+					.nextDelay(Duration.ofHours(1))
+					.build();
+
+			try (task; var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+				try {
+					task.enable();
+					Future<Boolean> disabling = workers.submit(task::disable);
+					assertThat(cancellationStarted.await(5, TimeUnit.SECONDS), is(true));
+					Future<Boolean> enabling = workers.submit(task::enable);
+					assertThat(refreshStarted.await(5, TimeUnit.SECONDS), is(true));
+
+					// Finish the earlier disable while the new enable is still executing its initial refresh.
+					finishCancellation.countDown();
+					assertThat(disabling.get(5, TimeUnit.SECONDS), is(true));
+					finishRefresh.countDown();
+					assertThat(enabling.get(5, TimeUnit.SECONDS), is(true));
+
+					assertThat(task.isEnabled(), is(true));
+					assertThat(task.isScheduled(), is(true));
+					verify(scheduledExecutor, times(2)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+					verify(nextFuture, never()).cancel(anyBoolean());
+				} finally {
+					finishCancellation.countDown();
+					finishRefresh.countDown();
+				}
+			}
+		}
 
 		@Test
 		@SuppressWarnings("resource")
