@@ -1623,6 +1623,30 @@ class ReschedulingTaskTest {
 			verify(logger).error("[{}] Error during task execution.", TASK_NAME, exception);
 		}
 
+		@Test
+		@SuppressWarnings("resource")
+		void shouldLogWhenReconcileDisablesBecauseNoPendingSchedule() throws Exception {
+			ScheduledFuture<?> scheduledFuture = mock(ScheduledFuture.class);
+			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
+			doReturn(scheduledFuture).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+			doReturn(true).when(scheduledFuture).cancel(anyBoolean());
+			LoggerAdapter logger = mock(LoggerAdapter.class);
+
+			ReschedulingTask task = ReschedulingTask.builder()
+					.name(TASK_NAME)
+					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
+					.task(Runnables.doNothing())
+					.nextDelay(() -> DELAY)
+					.logger(logger)
+					.build();
+			task.enable();
+
+			Method cancelScheduledTaskMethod = Methods.getOneDeclared("cancelScheduledTask", ReschedulingTask.class);
+			Methods.IgnoreAccess.invoke(cancelScheduledTaskMethod, task);
+
+			verify(logger).debug("[{}] Enabled with no pending schedule; disabling.", TASK_NAME);
+		}
+
 	}
 
 	@Nested
@@ -1746,6 +1770,7 @@ class ReschedulingTaskTest {
 		private final ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
 		private final ScheduledFuture<?> scheduledFuture = mock(ScheduledFuture.class);
 
+		@SuppressWarnings("resource")
 		private ReschedulingTask managedTask(final LoggerAdapter logger) {
 			doReturn(scheduledFuture).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
 			return ReschedulingTask.builder()

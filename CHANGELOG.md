@@ -6,6 +6,7 @@
 - Fixed `ReschedulingTask.enable()` to throw `IllegalStateException` after the task has been closed.
 - Changed `ReschedulingTask.close()` to mark the task permanently closed before cleaning up resources.
 - Changed `ReschedulingTask` to reconcile enabled state with the pending scheduled future after cancel or publish.
+- Added `ReschedulingTask.isNotScheduled()` to report whether there is no pending scheduled execution.
 
 ---
 

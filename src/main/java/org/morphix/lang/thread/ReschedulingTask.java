@@ -45,10 +45,7 @@ import org.morphix.reflection.Constructors;
  * any future executions and cancel any currently scheduled task. The task also provides a close method to clean up
  * resources when it is no longer needed.
  * <p>
- * Useful for token refreshers, cache refreshers, heartbeat mechanisms, etc.
- * <ul>
- * <li>TODO: add tests for the exact logging messages</li>
- * </ul>
+ * Useful for token refreshers, cache refreshers, heart-beat mechanisms, etc.
  *
  * @author Radu Sebastian LAZIN
  */
@@ -347,7 +344,7 @@ public class ReschedulingTask implements AutoCloseable {
 		if (isDone(tracked)) {
 			scheduledTask.compareAndSet(tracked, null);
 		}
-		if (!isScheduled()) {
+		if (isNotScheduled()) {
 			logger.debug("[{}] Enabled with no pending schedule; disabling.", name);
 			state.compareAndSet(State.ENABLED, State.DISABLED);
 		}
@@ -461,6 +458,16 @@ public class ReschedulingTask implements AutoCloseable {
 	 */
 	public boolean isScheduled() {
 		return isNotDone(scheduledTask.get());
+	}
+
+	/**
+	 * Returns true if there is no pending scheduled execution ({@link #scheduledTask} is null or already done).
+	 *
+	 * @return true if not scheduled, false if a future is still pending
+	 * @see #isScheduled()
+	 */
+	public boolean isNotScheduled() {
+		return !isScheduled();
 	}
 
 	/**
