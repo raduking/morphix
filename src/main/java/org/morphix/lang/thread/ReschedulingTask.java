@@ -286,10 +286,12 @@ public class ReschedulingTask implements AutoCloseable {
 	 */
 	private boolean cancelScheduledTask() {
 		ScheduledFuture<?> taskToCancel = scheduledTask.getAndSet(null);
+		boolean cancelled = true;
 		if (null != taskToCancel) {
-			return cancel(taskToCancel);
+			cancelled = cancel(taskToCancel);
 		}
-		return true;
+		reconcileSchedule();
+		return cancelled;
 	}
 
 	/**
@@ -326,7 +328,28 @@ public class ReschedulingTask implements AutoCloseable {
 		} catch (Exception e) {
 			logger.error("[{}] Error during task execution.", name, e);
 		} finally {
+			ScheduledFuture<?> tracked = scheduledTask.get();
+			if (isDone(tracked)) {
+				scheduledTask.compareAndSet(tracked, null);
+			}
 			scheduleNext();
+		}
+	}
+
+	/**
+	 * If the task is enabled but has no pending {@link #scheduledTask}, transitions to {@link State#DISABLED}.
+	 */
+	private void reconcileSchedule() {
+		if (!isEnabled()) {
+			return;
+		}
+		ScheduledFuture<?> tracked = scheduledTask.get();
+		if (isDone(tracked)) {
+			scheduledTask.compareAndSet(tracked, null);
+		}
+		if (!isScheduled()) {
+			logger.debug("[{}] Enabled with no pending schedule; disabling.", name);
+			state.compareAndSet(State.ENABLED, State.DISABLED);
 		}
 	}
 
@@ -359,6 +382,7 @@ public class ReschedulingTask implements AutoCloseable {
 					logger.debug("[{}] New task was already scheduled, cancelling not needed.", name);
 				}
 			}
+			reconcileSchedule();
 		} else {
 			logger.debug("[{}] Task was disabled during scheduling. Cancelling immediate orphan.", name);
 			cancel(newTask);
