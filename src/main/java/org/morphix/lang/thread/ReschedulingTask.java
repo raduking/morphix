@@ -45,6 +45,10 @@ import org.morphix.reflection.Constructors;
  * any future executions and cancel any currently scheduled task. The task also provides a close method to clean up
  * resources when it is no longer needed.
  * <p>
+ * Whether the task is enabled and whether a scheduler future is still pending are separate concerns. The task may be
+ * enabled with no pending future while the initial refresh runs on the thread that called {@link #enable()}, or after a
+ * scheduled run has finished and the tracked future reference has been cleared.
+ * <p>
  * Useful for token refreshers, cache refreshers, heart-beat mechanisms, etc.
  *
  * @author Radu Sebastian LAZIN
@@ -62,7 +66,7 @@ public class ReschedulingTask implements AutoCloseable {
 		DISABLED,
 
 		/**
-		 * The task is active and can execute and reschedule itself.
+		 * The task is active and can execute and reschedule itself. Does not imply a pending scheduled future.
 		 */
 		ENABLED,
 
