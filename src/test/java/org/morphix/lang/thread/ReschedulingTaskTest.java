@@ -1433,7 +1433,7 @@ class ReschedulingTaskTest {
 
 		@Test
 		@SuppressWarnings("resource")
-		void shouldLogScheduledNewTaskWhenNextExecutionIsScheduled() throws Exception {
+		void shouldLogScheduledNewTaskWhenNextExecutionIsScheduled() {
 			ScheduledFuture<?> scheduledFuture = mock(ScheduledFuture.class);
 			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
 			doReturn(scheduledFuture).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
@@ -1455,7 +1455,7 @@ class ReschedulingTaskTest {
 
 		@Test
 		@SuppressWarnings("resource")
-		void shouldLogWhenReplacingPreviouslyScheduledTaskWithNewOne() throws Exception {
+		void shouldLogWhenReplacingPreviouslyScheduledTaskWithNewOne() {
 			ScheduledFuture<?> future1 = mock(ScheduledFuture.class);
 			ScheduledFuture<?> future2 = mock(ScheduledFuture.class);
 			doReturn(true).when(future1).cancel(anyBoolean());
@@ -1638,11 +1638,11 @@ class ReschedulingTaskTest {
 			CountDownLatch finishCancellation = new CountDownLatch(1);
 			CountDownLatch refreshStarted = new CountDownLatch(1);
 			CountDownLatch finishRefresh = new CountDownLatch(1);
+
 			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
 			ScheduledFuture<?> firstFuture = mock(ScheduledFuture.class);
 			ScheduledFuture<?> nextFuture = mock(ScheduledFuture.class);
-			doReturn(firstFuture).doReturn(nextFuture).when(scheduledExecutor)
-					.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+			doReturn(firstFuture).doReturn(nextFuture).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
 			doAnswer(invocation -> {
 				cancellationStarted.countDown();
 				assertThat(finishCancellation.await(5, TimeUnit.SECONDS), is(true));
@@ -1657,6 +1657,7 @@ class ReschedulingTaskTest {
 				}
 				return null;
 			}).when(refresh).run();
+
 			ReschedulingTask task = ReschedulingTask.builder()
 					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
 					.task(refresh)
@@ -1671,7 +1672,7 @@ class ReschedulingTaskTest {
 					Future<Boolean> enabling = workers.submit(task::enable);
 					assertThat(refreshStarted.await(5, TimeUnit.SECONDS), is(true));
 
-					// Finish the earlier disable while the new enable is still executing its initial refresh.
+					// finish the earlier disable while the new enable is still executing its initial refresh
 					finishCancellation.countDown();
 					assertThat(disabling.get(5, TimeUnit.SECONDS), is(true));
 					finishRefresh.countDown();
@@ -1690,7 +1691,7 @@ class ReschedulingTaskTest {
 
 		@Test
 		@SuppressWarnings("resource")
-		void shouldCancelPreviouslyPublishedFutureWhenReschedulingWhileAnotherIsPending() throws Exception {
+		void shouldCancelPreviouslyPublishedFutureWhenReschedulingWhileAnotherIsPending() {
 			ScheduledFuture<?> future1 = mock(ScheduledFuture.class);
 			ScheduledFuture<?> future2 = mock(ScheduledFuture.class);
 			doReturn(true).when(future1).cancel(anyBoolean());
@@ -1717,7 +1718,7 @@ class ReschedulingTaskTest {
 
 		@Test
 		@SuppressWarnings("resource")
-		void shouldNotCancelScheduledTaskWhenReplacingWithTheSameFutureReference() throws Exception {
+		void shouldNotCancelScheduledTaskWhenReplacingWithTheSameFutureReference() {
 			ScheduledFuture<?> future = mock(ScheduledFuture.class);
 			ScheduledExecutorService mockExecutor = mock(ScheduledExecutorService.class);
 			doReturn(future).when(mockExecutor).schedule(any(Runnable.class), anyLong(), any());
