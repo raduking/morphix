@@ -1,5 +1,15 @@
 ## Release Notes
 
+`1.1.4`
+
+- Added `Threads.safeJoin(Thread, Duration)` to join a thread with a timeout, with `InterruptedException` handling.
+- Fixed `ReschedulingTask.enable()` to throw `IllegalStateException` after the task has been closed.
+- Changed `ReschedulingTask.close()` to mark the task permanently closed before cleaning up resources.
+- Fixed `ReschedulingTask.disable()` to preserve a concurrent enable while cancellation finishes.
+- Added `ReschedulingTask.isNotScheduled()` to report whether there is no pending scheduled execution.
+
+---
+
 `1.1.3`
 
 - Added `ExtendedField.valueNotNull()` to check whether the field value is not `null`, usable as a predicate for `ExtendedFields.findAllNonStatic`.
