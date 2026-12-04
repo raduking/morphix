@@ -1,209 +1,123 @@
 # ReschedulingTask — concurrency design
 
-This document describes the activation and execution ownership model, the races it addresses, and its remaining limitations. It is a design review, not a proof that every interleaving is correct.
+## Contract
 
-## 1. The model
+- Enabling an idle task runs its refresh immediately on the calling thread.
+- Disabling prevents continuation and detaches pending work. A running refresh retains exclusive ownership until it finishes.
+- Enabling while a refresh is running permits that refresh to schedule its successor after the usual delay; it does not start another refresh.
+- Closing permanently prevents further enabling.
+- Cancellation is cleanup, not the mechanism that releases running ownership. The existing explicit interruptOnCancel option is retained; interruption is cooperative.
 
-A task is a reusable configuration. An activation is one enabled period of that task. An execution is one invocation in that period. A scheduled future is the executor's handle for a submitted invocation, not its logical identity.
+## State model
 
 ```mermaid
 classDiagram
-    ReschedulingTask --> Activation : atomic reference
-    Activation --> State : immutable state
-    Activation --> Execution : atomic reference
+    ReschedulingTask --> Status : atomic reference
+    Status --> State : immutable lifecycle
+    Status --> Phase : immutable execution phase
+    Status --> Execution : optional identity
     Execution --> ScheduledFuture : atomic reference
-    ReschedulingTask --> ScheduledExecutorService : scheduler
-    ScheduledExecutorService ..> Execution : callback captures identity
     class State {
         DISABLED
         ENABLED
         CLOSED
     }
-    class Activation {
-        final State state
-        AtomicReference execution
+    class Phase {
+        IDLE
+        PENDING
+        RUNNING
     }
     class Execution {
         AtomicReference future
+        volatile boolean cancellationRequested
     }
 ```
 
-| Reference | Meaning | Writers |
-| --- | --- | --- |
-| `ReschedulingTask.activation` | Which activation is currently authoritative | enable, disable, close |
-| `Activation.state` | Immutable classification of that activation | constructor only |
-| `Activation.execution` | Current logical execution or submission reservation | enable, scheduleNext, cancellation |
-| `Execution.future` | Executor handle, once returned by schedule | submitting thread, cancellation |
+Status is the authoritative immutable snapshot. The execution identity identifies one invocation, not an enabled period. There is no activation object. Idle has no execution. Pending and running have exactly one execution. Pending is only valid while enabled; running can coexist with any lifecycle state.
 
-The disabled and closed objects are shared sentinels. An enabled activation is always a new object. Its state remains ENABLED even after it becomes obsolete. Therefore checking its state alone is insufficient: `isActive` also compares object identity with the task's current activation.
+| Operation | Transition |
+| --- | --- |
+| enable while idle | DISABLED/IDLE → ENABLED/RUNNING |
+| enable while running | DISABLED/RUNNING → ENABLED/RUNNING (same execution) |
+| disable while pending | ENABLED/PENDING → DISABLED/IDLE |
+| disable while running | ENABLED/RUNNING → DISABLED/RUNNING (same execution) |
+| callback admission | ENABLED/PENDING → ENABLED/RUNNING (same execution) |
+| completion while enabled | ENABLED/RUNNING → ENABLED/PENDING (new execution) |
+| completion while disabled | DISABLED/RUNNING → DISABLED/IDLE |
+| close | CLOSED with running ownership retained until completion, otherwise IDLE |
 
-## 2. State transitions
+Every transition uses compareAndSet on the entire snapshot. Losing a race means rereading the status and deciding again. No user refresh, delay supplier, scheduler submission, or cancellation retry runs within a monitor.
+
+## Normal continuation
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Disabled
-    Disabled --> Enabled: enable / new activation
-    Enabled --> Disabled: disable / detach activation
-    Enabled --> Closed: close / detach activation
-    Disabled --> Closed: close
-    Closed --> Closed: repeated close
+    [*] --> Idle
+    Idle --> Running: enable
+    Running --> Pending: finish and reserve successor
+    Pending --> Running: callback claims ownership
+    Pending --> Idle: disable and detach
+    Running --> Idle: finish while disabled or closed
 ```
 
-The atomic reference operations are the lifecycle transition points:
+The delay is calculated while retaining running ownership. Only after user work finishes may a successor be reserved. The previous future is not cancelled as part of normal continuation.
 
-- enable: compareAndExchange(DISABLED, next).
-- disable: compareAndSet(current, DISABLED).
-- close: getAndSet(CLOSED).
-
-Cancellation is subsequent cleanup, not the transition itself. A new activation may start while cancellation of an earlier one is still in progress.
-
-## 3. Normal execution
+## Disable and enable during a refresh
 
 ```mermaid
 sequenceDiagram
-    participant C as Caller
-    participant T as ReschedulingTask
-    participant A as Activation A
-    participant S as Scheduler
-    C->>T: enable()
-    T->>A: publish initial execution E0
-    T->>T: publish A atomically
-    T->>T: execute(A, E0) synchronously
-    T->>T: run refresh and compute next delay
-    T->>A: compareAndSet(E0, E1)
-    T->>S: schedule callback(A, E1)
-    S-->>T: future F1
-    T->>A: E1.future = F1
-    T-->>C: true
-    S->>T: execute(A, E1)
-    T->>T: run refresh and compute next delay
-    T->>A: compareAndSet(E1, E2)
-    T->>S: schedule callback(A, E2)
-    S-->>T: future F2
-    T->>A: E2.future = F2
+    participant R as Refresh thread
+    participant C as Lifecycle caller
+    participant S as Atomic status
+    R->>S: ENABLED/RUNNING E1
+    C->>S: disable: DISABLED/RUNNING E1
+    C->>S: enable: ENABLED/RUNNING E1
+    Note over C: No second refresh starts
+    R->>R: finish refresh and calculate delay
+    R->>S: ENABLED/PENDING E2
+    Note over S: E2 runs after the supplied delay
 ```
 
-The initial execution has no scheduled future because it runs on the enabling thread. Each subsequent execution reserves a new identity before submission. The predecessor is not cancelled during normal continuation: its refresh has finished and its callback is returning.
+Running ownership survives disabling. The new enable does not acquire a second execution. If completion wins the race and releases ownership first, enabling instead starts an immediate refresh.
 
-## 4. Why activation identity matters
-
-The previous implementation used a shared state and a shared future. An old callback could see ENABLED after a disable/enable cycle and mistake the new activation for its own.
-
-```mermaid
-sequenceDiagram
-    participant A as Old execution A
-    participant T as Task
-    participant B as New execution B
-    A->>A: refresh running
-    T->>T: disable / detach A
-    T->>T: enable / publish B
-    T->>B: initial refresh
-    B->>T: schedule successor for B
-    A->>T: scheduleNext(A, old execution)
-    T-->>A: isInactive(A) = true; return
-```
-
-The old activation cannot mutate B's execution reference. Even if cancellation fails, a callback that observes its activation is obsolete returns without running or rescheduling.
-
-## 5. Why execution identity matters
-
-A scheduler can invoke a callback before the submitting thread publishes the returned future. A positive delay does not prove publication happens first: the submitting thread may be suspended.
+## Pending cancellation and late publication
 
 ```mermaid
 sequenceDiagram
     participant P as Submitting thread
-    participant A as Activation
-    participant S as Scheduler callback
-    P->>A: reserve E1
-    P->>S: submit E1
-    Note over P: suspended before publishing F1
-    S->>A: verify E1 is current
-    S->>S: refresh
-    S->>A: reserve E2
-    S->>A: publish F2 into E2
-    P->>A: publish F1 into E1
-    Note over A: current execution remains E2
-```
-
-A late F1 publication cannot overwrite F2 because the futures are stored in distinct objects. No waiting or monitor is required.
-
-## 6. Disable during submission
-
-```mermaid
-sequenceDiagram
-    participant P as Submitting thread
-    participant T as Task
-    participant D as Disabling thread
-    P->>T: reserve E1 in A
-    P->>P: schedule E1
-    D->>T: replace A with DISABLED
-    D->>T: detach E1 from A
-    Note over D: E1.future may still be null
+    participant S as Atomic status
+    participant C as Lifecycle caller
+    P->>S: reserve PENDING E1
+    P->>P: submit callback E1
+    C->>S: disable: detach E1
+    C->>P: request cancellation of E1
+    C->>S: enable: RUNNING E2
     P->>P: publish F1 into E1
-    P->>T: isInactive(A)
-    P->>P: detach and cancel F1
+    P->>P: observe cancellation and cancel F1
 ```
 
-If cancellation sees the published future first, it removes it with getAndSet(null). If cancellation sees no future, the submitting thread performs cleanup after publication. The two paths compete for the same future reference; neither touches another activation.
+The callback must claim the exact pending execution before invoking refresh. A detached callback cannot claim a different execution even if cancellation fails. Publishing a future after cancellation cannot overwrite another execution's handle. The cancellation requester and submitting thread use getAndSet(null) to compete for cleanup of the same handle.
 
-## 7. Reading scheduleNext
+A callback can also run and reserve its successor before schedule returns. Each execution has its own future field so late publication remains isolated.
 
-| Step | Purpose |
-| --- | --- |
-| Check activation | Avoid unnecessary delay calculation for obsolete activations |
-| Calculate delay | User-supplied code may take time or trigger lifecycle changes |
-| Check activation and compareAndSet(previous, next) | Reserve a successor only for the expected predecessor |
-| Check activation again | Remove reservation if invalidated during reservation |
-| Submit callback | External operation; not atomic with lifecycle changes |
-| Publish future into next | Attach handle to its own execution, never to a successor |
-| Check activation again | Cancel a late handle if activation was invalidated |
+## Invariants and limitations
 
-The repeated checks are not interchangeable. They surround operations during which another thread can change ownership. They do not form one atomic transaction.
+1. Only a successful transition into RUNNING admits a refresh.
+2. Running ownership is retained across lifecycle changes and is released only after refresh completion or failure.
+3. A pending callback can only claim its own identity.
+4. A normal continuation does not cancel its predecessor.
+5. Closing is terminal.
 
-## 8. Invariants and limits
+Admission is the atomic transition into RUNNING, not the first instruction of user code. A thread already admitted may be suspended before invoking the refresh. Disabling does not revoke this admission.
 
-Under an executor that invokes each submitted callback once, and a synchronous execution wrapper:
+The public interruptOnCancel option is preserved for compatibility; the default is false. Cancelling a running future does not release its execution ownership. An immediate synchronous refresh has no scheduler future to interrupt.
 
-- The task has at most one authoritative enabled activation.
-- Each activation has at most one authoritative execution reference.
-- An obsolete activation cannot replace or cancel a newer activation's future.
-- A normal continuation does not cancel its predecessor.
-- A late future publication cannot replace a successor's future.
-- Closing prevents all later successful enable operations.
+isScheduled reports an unfinished published future for the enabled task, not a reservation or synchronous refresh. It is an observational snapshot.
 
-These are ownership invariants, not guarantees that only one physical callback or future exists at any instant. Old callbacks may still be running, cancellation may fail, and the executor may retain cancelled entries.
+Scheduling rejection releases the reservation and is propagated unless cancellation was requested. Recovery from scheduling failure, self-close on a managed executor thread, and bounded termination of an in-flight submission remain outside the scope of this refactoring. The existing managed executor shutdown policy is retained.
 
-### Remaining review findings
+## Verification
 
-1. **Admission is not execution.** execute checks activation and execution identity, then invokes user code. A thread can be suspended after those checks, another thread can disable or close the task, and the first thread can subsequently start the refresh. The implementation therefore does not guarantee that no refresh starts after disable returns. The same applies to close. Strict admission coordination would require a separately defined contract and mechanism.
-2. **Cross-activation overlap.** An old refresh can overlap the synchronous initial refresh of a new activation. This remains possible even with interruption enabled because interruption is cooperative and the initial refresh has no future.
-3. **Cancellation during future publication.** A scheduled callback can already be running while its future has not been published. disable may return before interruption or cancellation is attempted. If a submission never returns, cleanup cannot complete.
-4. **Managed close and in-flight submission.** close can see a reservation without a future and choose graceful executor shutdown. If a delayed future is already accepted but publication is stalled, executor.close may wait for that task. The termination timeout only applies to the shutdownNow path. Closing from the scheduler's own callback also warrants a dedicated test because waiting for its own termination can deadlock.
-5. **Scheduling failure.** RejectedExecutionException clears the reservation and is propagated if the activation is still active; the task may remain enabled with no future. Other failures (delay supplier, scheduler unwrap, logging) have no equivalent recovery. A defined failure policy is needed before claiming continued scheduling.
-6. **Observability.** isScheduled is a snapshot of an unfinished published future, not of logical execution or reservation. It can be false while a refresh or submission is in progress. Multiple reads are not a transactional snapshot.
-7. **Cleanup versus correctness.** cancel returning true does not prove user code stopped; returning false does not imply the old activation can reschedule. Cancellation retries and resource shutdown are independent of identity-based ownership.
+The test suite was rebuilt from develop. Tests that previously invoked private scheduling methods now exercise public operations and captured callbacks. Expectations of predecessor cancellation were intentionally changed to normal completion. New regression tests cover resuming a running execution, obsolete callbacks after re-enabling, and early callback execution before publication.
 
-## 9. Regression coverage audit
-
-Compared with develop, eight test methods were removed and three added. Tests that invoke private methods by reflection should be adapted to drive real callbacks or public lifecycle operations, not simply dropped. Exact messages may change, but meaningful observability and behaviour should remain covered.
-
-| Removed test | Required disposition |
-| --- | --- |
-| shouldSkipExecutionWhenDisabled | Replace with invocation of captured callback while disabled; also test after re-enable |
-| shouldNotCancelTaskIfEnabledBackAfterDisabled | Restore as late publication race: old submission returns after new activation publishes; old future cancelled, new future untouched |
-| shouldLogWhenReplacingPreviouslyScheduledTaskWithNewOne | Replace with normal continuation diagnostics and no predecessor cancellation |
-| shouldLogWhenNewTaskWasAlreadyScheduledCancellingNotNeeded | Replace with late publication and cancellation ownership diagnostics |
-| shouldLogWhenSkippingExecutionBecauseTaskIsDisabled | Restore via captured stale callback and logger verification |
-| shouldLogWhenSkippingSchedulingBecauseTaskIsDisabled | Restore via blocked refresh or delay supplier; verify no submission and decide expected diagnostic |
-| shouldCancelPreviouslyPublishedFutureWhenReschedulingWhileAnotherIsPending | Previous forced private scheduling is no longer a supported operation; replace with normal callback continuation test |
-| shouldNotCancelScheduledTaskWhenReplacingWithTheSameFutureReference | Previous forced private scheduling is no longer supported; explicitly document executor handle assumptions or retain a callback-based test if supported |
-
-New tests already present: shouldNotReschedulePreviousLifecycle, shouldRetainSuccessorWhenCallbackRunsBeforeFuturePublication, shouldIgnoreCallbackFromDisabledLifecycle. They cover important cases but are not a complete replacement for the removed coverage.
-
-Additional deterministic tests should use captured callbacks, controlled mock scheduler returns, latches with timeouts, and worker futures to surface exceptions. Cover disable before/after reservation, disable before/after future publication, re-enable during cancellation, late return after successor publication, cancellation failure, rejection, and close during submission. Avoid relying on sleep for ordering.
-
-## 10. Review decision
-
-Do not merge solely because the model can be drawn or because the number of lines decreased. Define the lifecycle contract, restore behavioural coverage, and execute the full test suite. Consider simplifying the representation only after establishing these invariants and test cases; removing a reference without accounting for early callback publication or lifecycle ownership would reintroduce the races.
-
-This document reflects static inspection of the current branch; no test execution or formal verification is implied.
+This document describes the intended contract and static reasoning; it does not establish that the Maven test suite has passed.
