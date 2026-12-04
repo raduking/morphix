@@ -59,6 +59,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.morphix.lang.Holder;
 import org.morphix.lang.function.ExecutionWrapper;
 import org.morphix.lang.function.LoggerAdapter;
 import org.morphix.lang.function.Predicates;
@@ -653,20 +654,26 @@ class ReschedulingTaskTest {
 		void shouldSkipExecutionWhenDisabled() {
 			AtomicInteger counter = new AtomicInteger();
 
+			Holder<ReschedulingTask> taskHolder = Holder.empty();
+
+			LoggerAdapter logger = mock(LoggerAdapter.class);
+			doAnswer(invocation -> {
+				// we disable before the execute is called
+				return taskHolder.get().disable();
+			}).when(logger).debug(eq("[{}] Enabling rescheduling task."), any(Object[].class));
+
 			ReschedulingTask task = ReschedulingTask.builder()
 					.name(TASK_NAME)
 					.scheduler(scheduler())
 					.task(counter::incrementAndGet)
 					.nextDelay(() -> DELAY)
-					.logger(LOGGER)
+					.logger(logger)
 					.build();
+			taskHolder.set(task);
 
 			assertThat(task.isDisabled(), is(true));
 
-			Method executeTaskMethod = Methods.getOneDeclared("execute", ReschedulingTask.class);
-			assertThat(executeTaskMethod, is(notNullValue()));
-
-			Methods.IgnoreAccess.invoke(executeTaskMethod, task);
+			task.enable();
 
 			assertThat(counter.get(), is(0));
 			assertThat(task.isScheduled(), is(false));
@@ -1571,7 +1578,14 @@ class ReschedulingTaskTest {
 		@Test
 		@SuppressWarnings("resource")
 		void shouldLogWhenSkippingExecutionBecauseTaskIsDisabled() {
+			Holder<ReschedulingTask> taskHolder = Holder.empty();
+
 			LoggerAdapter logger = mock(LoggerAdapter.class);
+			doAnswer(invocation -> {
+				// we disable before the execute is called
+				return taskHolder.get().disable();
+			}).when(logger).debug(eq("[{}] Enabling rescheduling task."), any(Object[].class));
+
 			ReschedulingTask task = ReschedulingTask.builder()
 					.name(TASK_NAME)
 					.scheduler(scheduler())
@@ -1579,9 +1593,9 @@ class ReschedulingTaskTest {
 					.nextDelay(() -> DELAY)
 					.logger(logger)
 					.build();
+			taskHolder.set(task);
 
-			Method executeMethod = Methods.getOneDeclared("execute", ReschedulingTask.class);
-			Methods.IgnoreAccess.invoke(executeMethod, task);
+			task.enable();
 
 			verify(logger).debug("[{}] Scheduler is disabled, skipping execution.", TASK_NAME);
 		}
