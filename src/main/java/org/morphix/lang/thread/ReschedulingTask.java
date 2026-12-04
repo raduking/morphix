@@ -318,6 +318,7 @@ public class ReschedulingTask implements AutoCloseable {
 			logger.debug("[{}] Scheduler is disabled, skipping execution.", name);
 			return;
 		}
+		ScheduledFuture<?> tracked = scheduledTask.get();
 		try {
 			if (ExecutionWrapper.EMPTY != executionWrapper) {
 				executionWrapper.execute(refreshTask);
@@ -327,10 +328,8 @@ public class ReschedulingTask implements AutoCloseable {
 		} catch (Exception e) {
 			logger.error("[{}] Error during task execution.", name, e);
 		} finally {
-			ScheduledFuture<?> tracked = scheduledTask.get();
-			if (isDone(tracked)) {
-				scheduledTask.compareAndSet(tracked, null);
-			}
+			// the refresh has finished, even though its scheduler future is not done yet
+			scheduledTask.compareAndSet(tracked, null);
 			scheduleNext();
 		}
 	}
