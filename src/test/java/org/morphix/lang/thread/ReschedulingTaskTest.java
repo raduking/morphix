@@ -647,7 +647,6 @@ class ReschedulingTaskTest {
 			assertThat(counter.get(), is(1));
 		}
 
-
 	}
 
 	@Nested
@@ -1162,7 +1161,6 @@ class ReschedulingTaskTest {
 			verify(mockFuture).cancel(anyBoolean());
 		}
 
-
 	}
 
 	@Nested
@@ -1363,7 +1361,6 @@ class ReschedulingTaskTest {
 			verify(logger).debug(eq("[{}] Scheduled new task: {}."), eq(TASK_NAME), any());
 		}
 
-
 		@Test
 		@SuppressWarnings("resource")
 		void shouldLogWhenTaskWasDisabledDuringSchedulingAndOrphanIsCancelled() throws Exception {
@@ -1398,9 +1395,6 @@ class ReschedulingTaskTest {
 			verify(logger, timeout(1000)).debug("[{}] Task was disabled during scheduling.", TASK_NAME);
 			verify(logger, timeout(1000)).debug(startsWith("[{}] Cancelling orphaned task."), eq(TASK_NAME));
 		}
-
-
-
 
 		@Test
 		@SuppressWarnings("resource")
@@ -1571,8 +1565,6 @@ class ReschedulingTaskTest {
 				}
 			}
 		}
-
-
 
 	}
 
