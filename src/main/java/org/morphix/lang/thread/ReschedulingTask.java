@@ -328,7 +328,7 @@ public class ReschedulingTask implements AutoCloseable {
 		} catch (Exception e) {
 			logger.error("[{}] Error during task execution.", name, e);
 		} finally {
-			// The refresh has finished, even though its scheduler future is not done yet.
+			// the refresh has finished, even though its scheduler future is not done yet
 			scheduledTask.compareAndSet(tracked, null);
 			scheduleNext();
 		}
