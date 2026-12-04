@@ -58,6 +58,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.morphix.lang.Holder;
 import org.morphix.lang.function.ExecutionWrapper;
 import org.morphix.lang.function.LoggerAdapter;
 import org.morphix.lang.function.Predicates;
@@ -650,27 +651,30 @@ class ReschedulingTaskTest {
 		@Test
 		@SuppressWarnings("resource")
 		void shouldSkipExecutionWhenDisabled() {
-			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
-			ScheduledFuture<?> first = mock(ScheduledFuture.class);
-			ScheduledFuture<?> second = mock(ScheduledFuture.class);
-			AtomicReference<Runnable> callback = new AtomicReference<>();
-			doAnswer(invocation -> {
-				callback.set(invocation.getArgument(0));
-				return first;
-			}).doReturn(second).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
-			Runnable refresh = mock(Runnable.class);
+			AtomicInteger counter = new AtomicInteger();
+
+			Holder<ReschedulingTask> taskHolder = Holder.empty();
+
 			LoggerAdapter logger = mock(LoggerAdapter.class);
+			doAnswer(invocation -> {
+				// we disable before the execute is called
+				return taskHolder.get().disable();
+			}).when(logger).debug(eq("[{}] Enabling rescheduling task."), any(Object[].class));
+
 			ReschedulingTask task = ReschedulingTask.builder()
 					.name(TASK_NAME)
-					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
-					.task(refresh)
-					.nextDelay(Duration.ofHours(1))
+					.scheduler(scheduler())
+					.task(counter::incrementAndGet)
+					.nextDelay(() -> DELAY)
 					.logger(logger)
 					.build();
+			taskHolder.set(task);
+
+			assertThat(task.isDisabled(), is(true));
+
 			task.enable();
-			task.disable();
-			callback.get().run();
-			verify(refresh, times(1)).run();
+
+			assertThat(counter.get(), is(0));
 			assertThat(task.isScheduled(), is(false));
 		}
 	}
@@ -1443,7 +1447,7 @@ class ReschedulingTaskTest {
 					.name(TASK_NAME)
 					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
 					.task(refresh)
-					.nextDelay(Duration.ofHours(1))
+					.nextDelay(DELAY)
 					.logger(logger)
 					.build();
 			task.enable();
@@ -1531,46 +1535,44 @@ class ReschedulingTaskTest {
 		@Test
 		@SuppressWarnings("resource")
 		void shouldLogWhenSkippingExecutionBecauseTaskIsDisabled() {
-			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
-			ScheduledFuture<?> first = mock(ScheduledFuture.class);
-			ScheduledFuture<?> second = mock(ScheduledFuture.class);
-			AtomicReference<Runnable> callback = new AtomicReference<>();
-			doAnswer(invocation -> {
-				callback.set(invocation.getArgument(0));
-				return first;
-			}).doReturn(second).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
-			Runnable refresh = mock(Runnable.class);
+			Holder<ReschedulingTask> taskHolder = Holder.empty();
+
 			LoggerAdapter logger = mock(LoggerAdapter.class);
+			doAnswer(invocation -> {
+				// we disable before the execute is called
+				return taskHolder.get().disable();
+			}).when(logger).debug(eq("[{}] Enabling rescheduling task."), any(Object[].class));
+
 			ReschedulingTask task = ReschedulingTask.builder()
 					.name(TASK_NAME)
-					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
-					.task(refresh)
-					.nextDelay(Duration.ofHours(1))
+					.scheduler(scheduler())
+					.task(Runnables.doNothing())
+					.nextDelay(() -> DELAY)
 					.logger(logger)
 					.build();
+			taskHolder.set(task);
+
 			task.enable();
-			task.disable();
-			callback.get().run();
-			verify(logger).debug("[{}] Scheduler is disabled or execution is obsolete, skipping execution.", TASK_NAME);
+
+			verify(logger).debug("[{}] Scheduler is disabled, skipping execution.", TASK_NAME);
 		}
 
 		@Test
 		@SuppressWarnings("resource")
 		void shouldLogWhenSkippingSchedulingBecauseTaskIsDisabled() {
 			LoggerAdapter logger = mock(LoggerAdapter.class);
-			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
-			AtomicReference<ReschedulingTask> reference = new AtomicReference<>();
+			Holder<ReschedulingTask> taskHolder = Holder.empty();
 			ReschedulingTask task = ReschedulingTask.builder()
 					.name(TASK_NAME)
-					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
-					.task(() -> reference.get().disable())
+					.scheduler(scheduler())
+					.task(() -> taskHolder.get().disable())
 					.nextDelay(DELAY)
 					.logger(logger)
 					.build();
-			reference.set(task);
+			taskHolder.set(task);
 			task.enable();
 			verify(logger).debug("[{}] Scheduler is disabled, skipping scheduling next execution.", TASK_NAME);
-			verify(scheduledExecutor, never()).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+			assertThat(task.isScheduled(), is(false));
 		}
 
 		@Test
@@ -1676,7 +1678,7 @@ class ReschedulingTaskTest {
 					.name(TASK_NAME)
 					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
 					.task(refresh)
-					.nextDelay(Duration.ofHours(1))
+					.nextDelay(DELAY)
 					.logger(logger)
 					.build();
 			task.enable();
@@ -1763,7 +1765,7 @@ class ReschedulingTaskTest {
 					.name(TASK_NAME)
 					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
 					.task(refresh)
-					.nextDelay(Duration.ofHours(1))
+					.nextDelay(DELAY)
 					.logger(logger)
 					.build();
 			task.enable();
