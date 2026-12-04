@@ -383,11 +383,14 @@ public class ReschedulingTask implements AutoCloseable {
 			}
 			return;
 		}
+		logger.debug("[{}] Scheduled new task: {}.", name, debugInfo(future));
 		next.future.set(future);
 		if (!isCurrent(current)) {
+			logger.debug("[{}] Task was disabled during scheduling.", name);
 			current.execution.compareAndSet(next, null);
 			ScheduledFuture<?> orphan = next.future.getAndSet(null);
 			if (null != orphan) {
+				logger.debug("[{}] Cancelling orphaned task.", name);
 				cancel(orphan);
 			}
 		}
