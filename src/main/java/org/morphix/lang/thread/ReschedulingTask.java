@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -38,7 +39,8 @@ import org.morphix.reflection.Constructors;
  * <p>
  * The task can be enabled or disabled, and it will manage its own scheduling and cancellation to ensure that only one
  * instance of the task is scheduled at any time. The scheduling is done after the current task execution finishes, so
- * if the task takes longer than the delay, it will not cause overlapping executions.
+ * executions within one activation do not overlap. Disabling and enabling again may overlap with an execution from
+ * a previous activation that has not yet finished, but that execution cannot reschedule into the new activation.
  * <p>
  * Enabling the task will start the task execution on the same thread that called {@link #enable()} and rescheduling
  * will be done on a separate thread managed by the provided {@link ScheduledExecutorService}. Disabling it will stop
@@ -75,6 +77,30 @@ public class ReschedulingTask implements AutoCloseable {
 		 */
 		CLOSED
 	}
+
+	/**
+	 * Unique activation of the task. Scheduled executions belong only to this activation.
+	 */
+	private static final class Lifecycle {
+
+		private final State state;
+		private final AtomicReference<Execution> execution = new AtomicReference<>();
+
+		private Lifecycle(final State state) {
+			this.state = state;
+		}
+	}
+
+	/**
+	 * Scheduling identity published before submitting the callback to the executor.
+	 */
+	private static final class Execution {
+
+		private final AtomicReference<ScheduledFuture<?>> future = new AtomicReference<>();
+	}
+
+	private static final Lifecycle DISABLED = new Lifecycle(State.DISABLED);
+	private static final Lifecycle CLOSED = new Lifecycle(State.CLOSED);
 
 	/**
 	 * Name space class for default values. Other defaults which are not constants:
@@ -171,14 +197,12 @@ public class ReschedulingTask implements AutoCloseable {
 	private final Duration minDelay;
 
 	/**
-	 * Retry strategy for task cancellation. Used when trying to cancel the currently scheduled task before scheduling a new
-	 * one.
+	 * Retry strategy for task cancellation. Used when cancelling an execution during disabling or closing.
 	 */
 	private final Retry taskCancelRetry;
 
 	/**
-	 * Whether to interrupt the task thread when canceling. This is used in the cancellation logic when trying to cancel the
-	 * currently scheduled task before scheduling a new one. Optional, defaults to false (do not interrupt).
+	 * Whether to interrupt the task thread when canceling. This is used when cancelling an execution during disabling or closing. Optional, defaults to false (do not interrupt).
 	 */
 	private final boolean interruptOnCancel;
 
@@ -191,12 +215,7 @@ public class ReschedulingTask implements AutoCloseable {
 	/**
 	 * Atomic lifecycle state. Only enabled tasks execute or reschedule themselves, and closing is permanent.
 	 */
-	private final AtomicReference<State> state = new AtomicReference<>(State.DISABLED);
-
-	/**
-	 * Atomic reference to the currently scheduled task. This allows for safe cancellation and rescheduling across threads.
-	 */
-	private final AtomicReference<ScheduledFuture<?>> scheduledTask = new AtomicReference<>();
+	private final AtomicReference<Lifecycle> lifecycle = new AtomicReference<>(DISABLED);
 
 	/**
 	 * Constructor with builder.
@@ -246,14 +265,17 @@ public class ReschedulingTask implements AutoCloseable {
 	/**
 	 * Permanently closes the task, ensuring that any scheduled executions are cancelled and resources are released.
 	 * <p>
-	 * Note: the scheduled task (future) and the scheduler will only be closed if the scheduler is managed by this instance.
+	 * The scheduled future is cancelled regardless of ownership; the scheduler is closed only if managed by this instance.
 	 *
 	 * @throws Exception if an error occurs during closing
 	 */
 	@Override
 	public void close() throws Exception {
-		state.set(State.CLOSED);
-		boolean cancelled = cancelScheduledTask();
+		Lifecycle previous = lifecycle.getAndSet(CLOSED);
+		if (CLOSED == previous) {
+			return;
+		}
+		boolean cancelled = cancelScheduledTask(previous);
 		scheduler.closeIfManaged(() -> closeRefreshScheduler(cancelled));
 	}
 
@@ -285,8 +307,9 @@ public class ReschedulingTask implements AutoCloseable {
 	 *
 	 * @return true if the task was successfully cancelled or there was no task to cancel, false if cancellation failed
 	 */
-	private boolean cancelScheduledTask() {
-		ScheduledFuture<?> taskToCancel = scheduledTask.getAndSet(null);
+	private boolean cancelScheduledTask(final Lifecycle current) {
+		Execution execution = current.execution.getAndSet(null);
+		ScheduledFuture<?> taskToCancel = null == execution ? null : execution.future.getAndSet(null);
 		if (null != taskToCancel) {
 			return cancel(taskToCancel);
 		}
@@ -313,8 +336,8 @@ public class ReschedulingTask implements AutoCloseable {
 	 * Executes the refresh task and schedules the next execution. If the task is disabled, it will skip execution and
 	 * rescheduling.
 	 */
-	private void execute() {
-		if (isDisabled()) {
+	private void execute(final Lifecycle current, final Execution execution) {
+		if (!isCurrent(current) || execution != current.execution.get()) {
 			logger.debug("[{}] Scheduler is disabled, skipping execution.", name);
 			return;
 		}
@@ -327,11 +350,7 @@ public class ReschedulingTask implements AutoCloseable {
 		} catch (Exception e) {
 			logger.error("[{}] Error during task execution.", name, e);
 		} finally {
-			ScheduledFuture<?> tracked = scheduledTask.get();
-			if (isDone(tracked)) {
-				scheduledTask.compareAndSet(tracked, null);
-			}
-			scheduleNext();
+			scheduleNext(current, execution);
 		}
 	}
 
@@ -339,35 +358,43 @@ public class ReschedulingTask implements AutoCloseable {
 	 * Schedules the next execution based on the delay provided by the {@link #nextDelaySupplier}.
 	 */
 	@SuppressWarnings("resource")
-	private void scheduleNext() {
-		if (isDisabled()) {
-			logger.debug("[{}] Scheduler is disabled, skipping scheduling next execution.", name);
+	private void scheduleNext(final Lifecycle current, final Execution previous) {
+		if (!isCurrent(current)) {
 			return;
 		}
 		Duration delay = Comparables.max(nextDelaySupplier.get(), minDelay);
+		Execution next = new Execution();
+		if (!isCurrent(current) || !current.execution.compareAndSet(previous, next)) {
+			return;
+		}
+		if (!isCurrent(current)) {
+			current.execution.compareAndSet(next, null);
+			return;
+		}
 		logger.debug("[{}] Scheduling next execution in {}ms.", name, delay.toMillis());
 		ScheduledExecutorService executor = scheduler.unwrap();
-		ScheduledFuture<?> newTask = executor.schedule(this::execute, delay.toMillis(), TimeUnit.MILLISECONDS);
-		if (isEnabled()) {
-			logger.debug("[{}] Scheduled new task: {}.", name, debugInfo(newTask));
-			ScheduledFuture<?> previous = scheduledTask.getAndSet(newTask);
-			if (null != previous && previous != newTask) {
-				logger.debug("[{}] Replacing previously scheduled task with a new one: cancelling {}.", name, debugInfo(previous));
-				cancel(previous);
+		ScheduledFuture<?> future;
+		try {
+			future = executor.schedule(() -> execute(current, next), delay.toMillis(), TimeUnit.MILLISECONDS);
+		} catch (RejectedExecutionException e) {
+			current.execution.compareAndSet(next, null);
+			if (isCurrent(current)) {
+				throw e;
 			}
-			if (isDisabled()) {
-				logger.debug("[{}] Task was disabled during scheduling.", name);
-				if (scheduledTask.compareAndSet(newTask, null)) {
-					logger.debug("[{}] Cancelling orphaned task.", name);
-					cancel(newTask);
-				} else {
-					logger.debug("[{}] New task was already scheduled, cancelling not needed.", name);
-				}
-			}
-		} else {
-			logger.debug("[{}] Task was disabled during scheduling. Cancelling immediate orphan.", name);
-			cancel(newTask);
+			return;
 		}
+		next.future.set(future);
+		if (!isCurrent(current)) {
+			current.execution.compareAndSet(next, null);
+			ScheduledFuture<?> orphan = next.future.getAndSet(null);
+			if (null != orphan) {
+				cancel(orphan);
+			}
+		}
+	}
+
+	private boolean isCurrent(final Lifecycle current) {
+		return State.ENABLED == current.state && current == lifecycle.get();
 	}
 
 	/**
@@ -377,15 +404,18 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @throws IllegalStateException if the task has been closed
 	 */
 	public boolean enable() {
-		State previous = state.compareAndExchange(State.DISABLED, State.ENABLED);
-		if (State.CLOSED == previous) {
+		Lifecycle next = new Lifecycle(State.ENABLED);
+		Execution initial = new Execution();
+		next.execution.set(initial);
+		Lifecycle previous = lifecycle.compareAndExchange(DISABLED, next);
+		if (CLOSED == previous) {
 			throw new IllegalStateException("Cannot enable a closed rescheduling task");
 		}
-		if (State.ENABLED == previous) {
+		if (DISABLED != previous) {
 			return false;
 		}
 		logger.debug("[{}] Enabling rescheduling task.", name);
-		execute();
+		execute(next, initial);
 		return true;
 	}
 
@@ -395,11 +425,12 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if the task was disabled, false if it was already disabled
 	 */
 	public boolean disable() {
-		if (!state.compareAndSet(State.ENABLED, State.DISABLED)) {
+		Lifecycle current = lifecycle.get();
+		if (State.ENABLED != current.state || !lifecycle.compareAndSet(current, DISABLED)) {
 			return false;
 		}
 		logger.debug("[{}] Disabling rescheduling task.", name);
-		cancelScheduledTask();
+		cancelScheduledTask(current);
 		return true;
 	}
 
@@ -423,7 +454,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if enabled, false if disabled
 	 */
 	public boolean isEnabled() {
-		return State.ENABLED == state.get();
+		return State.ENABLED == lifecycle.get().state;
 	}
 
 	/**
@@ -441,11 +472,13 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if a task is scheduled and not done, false otherwise
 	 */
 	public boolean isScheduled() {
-		return isNotDone(scheduledTask.get());
+		Lifecycle current = lifecycle.get();
+		Execution execution = current.execution.get();
+		return isCurrent(current) && null != execution && isNotDone(execution.future.get());
 	}
 
 	/**
-	 * Returns true if there is no pending scheduled execution ({@link #scheduledTask} is null or already done).
+	 * Returns true if there is no pending scheduled execution (the current lifecycle has no unfinished scheduler future).
 	 *
 	 * @return true if not scheduled, false if a future is still pending
 	 * @see #isScheduled()
