@@ -1647,6 +1647,36 @@ class ReschedulingTaskTest {
 
 		@Test
 		@SuppressWarnings("resource")
+		void shouldNotCancelCurrentFutureDuringNormalRescheduling() {
+			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
+			ScheduledFuture<?> first = mock(ScheduledFuture.class);
+			ScheduledFuture<?> second = mock(ScheduledFuture.class);
+			AtomicReference<Runnable> callback = new AtomicReference<>();
+			doAnswer(invocation -> {
+				callback.set(invocation.getArgument(0));
+				return first;
+			}).doReturn(second).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+
+			ReschedulingTask task = ReschedulingTask.builder()
+					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
+					.task(Runnables.doNothing())
+					.nextDelay(DELAY)
+					.interruptOnCancel(true)
+					.build();
+
+			task.enable();
+			callback.get().run();
+
+			verify(first, never()).cancel(anyBoolean());
+			verify(second, never()).cancel(anyBoolean());
+			assertThat(task.isScheduled(), is(true));
+
+			task.disable();
+			verify(second).cancel(true);
+		}
+
+		@Test
+		@SuppressWarnings("resource")
 		void shouldKeepConcurrentEnableWhenPreviousDisableFinishesCancellation() throws Exception {
 			CountDownLatch cancellationStarted = new CountDownLatch(1);
 			CountDownLatch finishCancellation = new CountDownLatch(1);
