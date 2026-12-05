@@ -20,7 +20,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -46,14 +45,36 @@ import org.morphix.reflection.Constructors;
  * any future executions and cancel any currently scheduled task. The task also provides a close method to clean up
  * resources when it is no longer needed.
  * <p>
- * Useful for token refreshers, cache refreshers, heartbeat mechanisms, etc.
- * <ul>
- * <li>TODO: add tests for the exact logging messages</li>
- * </ul>
+ * Whether the task is enabled and whether a scheduler future is still pending are separate concerns. The task may be
+ * enabled with no pending future while the initial refresh runs on the thread that called {@link #enable()}, or after a
+ * scheduled run has finished and the tracked future reference has been cleared.
+ * <p>
+ * Useful for token refreshers, cache refreshers, heart-beat mechanisms, etc.
  *
  * @author Radu Sebastian LAZIN
  */
 public class ReschedulingTask implements AutoCloseable {
+
+	/**
+	 * Lifecycle states. A closed task cannot be enabled again.
+	 */
+	private enum State {
+
+		/**
+		 * The task is inactive and can be enabled.
+		 */
+		DISABLED,
+
+		/**
+		 * The task is active and can execute and reschedule itself. Does not imply a pending scheduled future.
+		 */
+		ENABLED,
+
+		/**
+		 * The task is permanently inactive and cannot be enabled again.
+		 */
+		CLOSED
+	}
 
 	/**
 	 * Name space class for default values. Other defaults which are not constants:
@@ -168,10 +189,9 @@ public class ReschedulingTask implements AutoCloseable {
 	private final Duration terminationTimeout;
 
 	/**
-	 * Atomic flag to indicate whether the task is enabled or disabled. When disabled, the task will not execute or
-	 * reschedule itself.
+	 * Atomic lifecycle state. Only enabled tasks execute or reschedule themselves, and closing is permanent.
 	 */
-	private final AtomicBoolean enabled = new AtomicBoolean(false);
+	private final AtomicReference<State> state = new AtomicReference<>(State.DISABLED);
 
 	/**
 	 * Atomic reference to the currently scheduled task. This allows for safe cancellation and rescheduling across threads.
@@ -224,7 +244,7 @@ public class ReschedulingTask implements AutoCloseable {
 	}
 
 	/**
-	 * Closes the task, ensuring that any scheduled executions are cancelled and resources are released.
+	 * Permanently closes the task, ensuring that any scheduled executions are cancelled and resources are released.
 	 * <p>
 	 * Note: the scheduled task (future) and the scheduler will only be closed if the scheduler is managed by this instance.
 	 *
@@ -232,7 +252,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 */
 	@Override
 	public void close() throws Exception {
-		enabled.set(false);
+		state.set(State.CLOSED);
 		boolean cancelled = cancelScheduledTask();
 		scheduler.closeIfManaged(() -> closeRefreshScheduler(cancelled));
 	}
@@ -298,6 +318,7 @@ public class ReschedulingTask implements AutoCloseable {
 			logger.debug("[{}] Scheduler is disabled, skipping execution.", name);
 			return;
 		}
+		ScheduledFuture<?> tracked = scheduledTask.get();
 		try {
 			if (ExecutionWrapper.EMPTY != executionWrapper) {
 				executionWrapper.execute(refreshTask);
@@ -307,6 +328,8 @@ public class ReschedulingTask implements AutoCloseable {
 		} catch (Exception e) {
 			logger.error("[{}] Error during task execution.", name, e);
 		} finally {
+			// the refresh has finished, even though its scheduler future is not done yet
+			scheduledTask.compareAndSet(tracked, null);
 			scheduleNext();
 		}
 	}
@@ -326,7 +349,11 @@ public class ReschedulingTask implements AutoCloseable {
 		ScheduledFuture<?> newTask = executor.schedule(this::execute, delay.toMillis(), TimeUnit.MILLISECONDS);
 		if (isEnabled()) {
 			logger.debug("[{}] Scheduled new task: {}.", name, debugInfo(newTask));
-			scheduledTask.set(newTask);
+			ScheduledFuture<?> previous = scheduledTask.getAndSet(newTask);
+			if (null != previous && previous != newTask) {
+				logger.debug("[{}] Replacing previously scheduled task with a new one: cancelling {}.", name, debugInfo(previous));
+				cancel(previous);
+			}
 			if (isDisabled()) {
 				logger.debug("[{}] Task was disabled during scheduling.", name);
 				if (scheduledTask.compareAndSet(newTask, null)) {
@@ -346,9 +373,14 @@ public class ReschedulingTask implements AutoCloseable {
 	 * Starts the self-rescheduling task (if not already running).
 	 *
 	 * @return true if the task was started, false if it was already enabled
+	 * @throws IllegalStateException if the task has been closed
 	 */
 	public boolean enable() {
-		if (!enabled.compareAndSet(false, true)) {
+		State previous = state.compareAndExchange(State.DISABLED, State.ENABLED);
+		if (State.CLOSED == previous) {
+			throw new IllegalStateException("Cannot enable a closed rescheduling task");
+		}
+		if (State.ENABLED == previous) {
 			return false;
 		}
 		logger.debug("[{}] Enabling rescheduling task.", name);
@@ -362,7 +394,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if the task was disabled, false if it was already disabled
 	 */
 	public boolean disable() {
-		if (!enabled.compareAndSet(true, false)) {
+		if (!state.compareAndSet(State.ENABLED, State.DISABLED)) {
 			return false;
 		}
 		logger.debug("[{}] Disabling rescheduling task.", name);
@@ -390,7 +422,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if enabled, false if disabled
 	 */
 	public boolean isEnabled() {
-		return enabled.get();
+		return State.ENABLED == state.get();
 	}
 
 	/**
@@ -409,6 +441,16 @@ public class ReschedulingTask implements AutoCloseable {
 	 */
 	public boolean isScheduled() {
 		return isNotDone(scheduledTask.get());
+	}
+
+	/**
+	 * Returns true if there is no pending scheduled execution ({@link #scheduledTask} is null or already done).
+	 *
+	 * @return true if not scheduled, false if a future is still pending
+	 * @see #isScheduled()
+	 */
+	public boolean isNotScheduled() {
+		return !isScheduled();
 	}
 
 	/**
