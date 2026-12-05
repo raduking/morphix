@@ -1646,6 +1646,45 @@ class ReschedulingTaskTest {
 	class ConcurrentSchedulingTests {
 
 		@Test
+		@Timeout(10)
+		void shouldNotStartAnotherExecutionWhenReenabledWhileRunning() throws Exception {
+			CountDownLatch started = new CountDownLatch(1);
+			CountDownLatch finish = new CountDownLatch(1);
+			AtomicInteger executions = new AtomicInteger();
+			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
+			ScheduledFuture<?> future = mock(ScheduledFuture.class);
+			doReturn(future).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+			ReschedulingTask task = ReschedulingTask.builder()
+					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
+					.task(() -> {
+						if (1 == executions.incrementAndGet()) {
+							started.countDown();
+							Threads.safeWait(finish);
+						}
+					})
+					.nextDelay(Duration.ofHours(1))
+					.build();
+
+			try (task; var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+				try {
+					Future<Boolean> enabling = workers.submit(task::enable);
+					assertThat(started.await(5, TimeUnit.SECONDS), is(true));
+					assertThat(task.disable(), is(true));
+					assertThat(task.enable(), is(true));
+					assertThat(executions.get(), is(1));
+					verify(scheduledExecutor, never()).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+
+					finish.countDown();
+					assertThat(enabling.get(5, TimeUnit.SECONDS), is(true));
+					verify(scheduledExecutor).schedule(any(Runnable.class), eq(Duration.ofHours(1).toMillis()), eq(TimeUnit.MILLISECONDS));
+					assertThat(task.isScheduled(), is(true));
+				} finally {
+					finish.countDown();
+				}
+			}
+		}
+
+		@Test
 		@SuppressWarnings("resource")
 		void shouldNotCancelCurrentFutureDuringNormalRescheduling() {
 			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
