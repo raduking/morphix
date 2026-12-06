@@ -19,6 +19,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -36,6 +37,8 @@ import org.junit.jupiter.api.Timeout;
 import org.mockito.ArgumentCaptor;
 import org.morphix.lang.function.Runnables;
 import org.morphix.lang.resource.ScopedResource;
+import org.morphix.lang.retry.Retry;
+import org.morphix.lang.retry.WaitCounter;
 
 /**
  * Test class for {@link ManagedTaskExecutor}.
@@ -579,6 +582,102 @@ class ManagedTaskExecutorTest {
 			assertThat(scheduler.awaitTermination(5, TimeUnit.SECONDS), is(true));
 			assertThat(executor.isClosed(), is(true));
 			assertThat(executor.isRunning(), is(false));
+		}
+	}
+
+	@Test
+	@SuppressWarnings("resource")
+	void shouldRetryCancellationBeforeShuttingDownManagedScheduler() {
+		ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+		ScheduledFuture<?> future = mock(ScheduledFuture.class);
+		when(scheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> future);
+		when(future.cancel(false)).thenReturn(false, true);
+
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+				.scheduler(ScopedResource.managed(scheduler))
+				.taskCancelRetry(Retry.of(WaitCounter.of(3, Duration.ZERO)))
+				.build()) {
+			executor.enable();
+			assertThat(executor.schedule(Runnables.doNothing(), Duration.ofDays(1)), is(true));
+
+			executor.close();
+
+			verify(future, times(2)).cancel(false);
+			verify(scheduler).shutdown();
+			verify(scheduler, never()).shutdownNow();
+			assertThat(executor.isNotScheduled(), is(true));
+		}
+	}
+
+	@Test
+	@SuppressWarnings("resource")
+	void shouldForceShutdownManagedSchedulerWhenCancellationFails() {
+		ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+		ScheduledFuture<?> future = mock(ScheduledFuture.class);
+		when(scheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> future);
+
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+				.scheduler(ScopedResource.managed(scheduler))
+				.taskCancelRetry(Retry.of(WaitCounter.of(3, Duration.ZERO)))
+				.build()) {
+			executor.enable();
+			assertThat(executor.schedule(Runnables.doNothing(), Duration.ofDays(1)), is(true));
+
+			executor.close();
+
+			verify(future, times(3)).cancel(false);
+			verify(scheduler).shutdownNow();
+			verify(scheduler, never()).shutdown();
+			assertThat(executor.isClosed(), is(true));
+			assertThat(executor.isNotScheduled(), is(true));
+		}
+	}
+
+	@Test
+	@SuppressWarnings("resource")
+	void shouldNotShutdownUnmanagedSchedulerWhenCancellationFails() {
+		ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+		ScheduledFuture<?> future = mock(ScheduledFuture.class);
+		ArgumentCaptor<Runnable> callback = ArgumentCaptor.forClass(Runnable.class);
+		when(scheduler.schedule(callback.capture(), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> future);
+
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+				.scheduler(ScopedResource.unmanaged(scheduler))
+				.build()) {
+			Runnable task = mock(Runnable.class);
+			executor.enable();
+			assertThat(executor.schedule(task, Duration.ofDays(1)), is(true));
+
+			executor.close();
+			callback.getValue().run();
+
+			verify(future).cancel(false);
+			verify(scheduler, never()).shutdown();
+			verify(scheduler, never()).shutdownNow();
+			verify(task, never()).run();
+		}
+	}
+
+	@Test
+	@SuppressWarnings("resource")
+	void shouldStopRetryingWhenFutureCompletes() {
+		ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+		ScheduledFuture<?> future = mock(ScheduledFuture.class);
+		when(scheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> future);
+		when(future.isDone()).thenReturn(false, false, true);
+
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+				.scheduler(ScopedResource.managed(scheduler))
+				.taskCancelRetry(Retry.of(WaitCounter.of(3, Duration.ZERO)))
+				.build()) {
+			executor.enable();
+			assertThat(executor.schedule(Runnables.doNothing(), Duration.ofDays(1)), is(true));
+
+			executor.close();
+
+			verify(future).cancel(false);
+			verify(scheduler).shutdown();
+			verify(scheduler, never()).shutdownNow();
 		}
 	}
 
