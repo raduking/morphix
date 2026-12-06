@@ -26,9 +26,17 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.morphix.lang.function.Runnables;
 import org.morphix.lang.thread.ManagedTaskExecutor.ExecutionPolicy;
 
+/**
+ * Test class for {@link ManagedTaskExecutor}.
+ *
+ * @author Radu Sebastian LAZIN
+ */
 class ManagedTaskExecutorTest {
+
+	private static final String TEST_EXCEPTION_MESSAGE = "Expected test exception";
 
 	@Test
 	void shouldBeDisabledAndSequentialByDefault() {
@@ -57,6 +65,7 @@ class ManagedTaskExecutorTest {
 		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
 			Thread caller = Thread.currentThread();
 			executor.enable();
+
 			assertThat(executor.execute(() -> {
 				assertThat(Thread.currentThread(), is(caller));
 				assertThat(executor.isRunning(), is(true));
@@ -69,8 +78,11 @@ class ManagedTaskExecutorTest {
 	void shouldRejectExecutionWhenDisabledOrClosed() {
 		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
 			Runnable task = mock(Runnable.class);
+
 			assertThat(executor.execute(task), is(false));
+
 			executor.close();
+
 			assertThat(executor.execute(task), is(false));
 			verify(task, never()).run();
 			assertThat(executor.isClosed(), is(true));
@@ -83,11 +95,12 @@ class ManagedTaskExecutorTest {
 	void shouldReleaseExecutionWhenTaskThrows() {
 		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
 			executor.enable();
+
 			assertThrows(IllegalStateException.class, () -> executor.execute(() -> {
-				throw new IllegalStateException("test");
+				throw new IllegalStateException(TEST_EXCEPTION_MESSAGE);
 			}));
 			assertThat(executor.isRunning(), is(false));
-			assertThat(executor.execute(() -> { }), is(true));
+			assertThat(executor.execute(Runnables.doNothing()), is(true));
 		}
 	}
 
@@ -105,6 +118,7 @@ class ManagedTaskExecutorTest {
 					started.countDown();
 					await(finish);
 				}));
+
 				assertThat(started.await(5, TimeUnit.SECONDS), is(true));
 				assertThat(executor.disable(), is(true));
 				assertThat(executor.isRunning(), is(true));
@@ -113,6 +127,7 @@ class ManagedTaskExecutorTest {
 				verify(next, never()).run();
 
 				finish.countDown();
+
 				assertThat(first.get(5, TimeUnit.SECONDS), is(true));
 				assertThat(executor.isRunning(), is(false));
 				assertThat(executor.execute(next), is(true));
@@ -128,6 +143,8 @@ class ManagedTaskExecutorTest {
 	void shouldAllowConcurrentExecutions() throws Exception {
 		CountDownLatch started = new CountDownLatch(2);
 		CountDownLatch finish = new CountDownLatch(1);
+		CountDownLatch ended = new CountDownLatch(1);
+
 		try (ManagedTaskExecutor executor = new ManagedTaskExecutor(ExecutionPolicy.CONCURRENT);
 				var workers = Executors.newVirtualThreadPerTaskExecutor()) {
 			executor.enable();
@@ -135,12 +152,15 @@ class ManagedTaskExecutorTest {
 				Runnable task = () -> {
 					started.countDown();
 					await(finish);
+					ended.countDown();
 				};
 				Future<Boolean> first = workers.submit(() -> executor.execute(task));
 				Future<Boolean> second = workers.submit(() -> executor.execute(task));
+
 				assertThat(started.await(5, TimeUnit.SECONDS), is(true));
 				assertThat(executor.isRunning(), is(true));
 				finish.countDown();
+
 				assertThat(first.get(5, TimeUnit.SECONDS), is(true));
 				assertThat(second.get(5, TimeUnit.SECONDS), is(true));
 				assertThat(executor.isRunning(), is(false));
@@ -148,12 +168,14 @@ class ManagedTaskExecutorTest {
 				finish.countDown();
 			}
 		}
+		Threads.safeWait(ended);
 	}
 
 	@Test
 	void shouldRetainRunningOwnershipWhenClosedFromTask() {
 		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
 			executor.enable();
+
 			assertThat(executor.execute(() -> {
 				executor.close();
 				assertThat(executor.isClosed(), is(true));
@@ -169,7 +191,7 @@ class ManagedTaskExecutorTest {
 			assertThat(latch.await(5, TimeUnit.SECONDS), is(true));
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
-			throw new AssertionError(e);
+			throw new AssertionError("Thread interrupted", e);
 		}
 	}
 }

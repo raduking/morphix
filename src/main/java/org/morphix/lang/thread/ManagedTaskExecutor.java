@@ -20,8 +20,8 @@ import org.morphix.reflection.Constructors;
 /**
  * Manages the lifecycle and execution policy of tasks.
  * <p>
- * An executor starts disabled. Closing is permanent. Disabling or closing does not release ownership of a running
- * task: ownership is released only when the task returns or throws.
+ * An executor starts disabled. Closing is permanent. Disabling or closing does not release ownership of a running task:
+ * ownership is released only when the task returns or throws.
  * <p>
  * This initial implementation supports synchronous execution. A sequential executor rejects immediate execution
  * requests while busy until pending task support is introduced.
@@ -50,8 +50,20 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * Executor lifecycle.
 	 */
 	private enum State {
+
+		/**
+		 * Executor is disabled, no tasks will be accepted.
+		 */
 		DISABLED,
+
+		/**
+		 * Executor is enabled.
+		 */
 		ENABLED,
+
+		/**
+		 * Executor is closed, this is a final state.
+		 */
 		CLOSED
 	}
 
@@ -63,14 +75,30 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 */
 	private record Status(State state, int running) {
 
+		/**
+		 * Returns a new status with the given next state and the same number of admitted executions.
+		 *
+		 * @param nextState the next state
+		 * @return a new status object
+		 */
 		Status withState(final State nextState) {
 			return new Status(nextState, running);
 		}
 
+		/**
+		 * Returns a new status with the same state and executions plus 1.
+		 *
+		 * @return a new status with the same state and executions plus 1
+		 */
 		Status start() {
 			return new Status(state, running + 1);
 		}
 
+		/**
+		 * Returns a new status with the same state and executions minus 1.
+		 *
+		 * @return a new status with the same state and executions minus 1
+		 */
 		Status finish() {
 			return new Status(state, running - 1);
 		}
@@ -86,12 +114,22 @@ public class ManagedTaskExecutor implements AutoCloseable {
 		 */
 		public static final ExecutionPolicy EXECUTION_POLICY = ExecutionPolicy.SEQUENTIAL;
 
+		/**
+		 * Hide constructor.
+		 */
 		private Default() {
 			throw Constructors.unsupportedOperationException();
 		}
 	}
 
+	/**
+	 * The execution policy.
+	 */
 	private final ExecutionPolicy executionPolicy;
+
+	/**
+	 * The current status.
+	 */
 	private final AtomicReference<Status> status = new AtomicReference<>(new Status(State.DISABLED, 0));
 
 	/**
@@ -118,7 +156,8 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 */
 	public boolean enable() {
 		Status previous = status.getAndUpdate(current -> State.DISABLED == current.state()
-				? current.withState(State.ENABLED) : current);
+				? current.withState(State.ENABLED)
+				: current);
 		if (State.CLOSED == previous.state()) {
 			throw new IllegalStateException("Cannot enable a closed managed task executor");
 		}
@@ -132,7 +171,8 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 */
 	public boolean disable() {
 		Status previous = status.getAndUpdate(current -> State.ENABLED == current.state()
-				? current.withState(State.DISABLED) : current);
+				? current.withState(State.DISABLED)
+				: current);
 		return State.ENABLED == previous.state();
 	}
 
