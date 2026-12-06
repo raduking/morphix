@@ -21,6 +21,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 import org.morphix.async.Futures;
+import org.morphix.lang.retry.Retry;
 
 /**
  * Manages the lifecycle and sequential execution of tasks.
@@ -67,6 +68,11 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * Whether to interrupt the running task on disable or close.
 	 */
 	private final boolean interruptOnCancel;
+
+	/**
+	 * Retry policy for cancelling a detached scheduled task.
+	 */
+	private final Retry taskCancelRetry;
 
 	/**
 	 * The future of the next task, while its delay has not been processed, guarded by {@link #lock}.
@@ -121,8 +127,20 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @param interruptOnCancel whether to interrupt the running task on disable or close
 	 */
 	public ManagedTaskExecutor(final ScheduledExecutorService scheduler, final boolean interruptOnCancel) {
+		this(scheduler, interruptOnCancel, Retry.noRetry());
+	}
+
+	/**
+	 * Creates a disabled executor with configurable cancellation.
+	 *
+	 * @param scheduler externally managed scheduler, or null for synchronous execution only
+	 * @param interruptOnCancel whether to interrupt the running task on disable or close
+	 * @param taskCancelRetry retry policy for scheduled task cancellation
+	 */
+	public ManagedTaskExecutor(final ScheduledExecutorService scheduler, final boolean interruptOnCancel, final Retry taskCancelRetry) {
 		this.scheduler = scheduler;
 		this.interruptOnCancel = interruptOnCancel;
+		this.taskCancelRetry = Objects.requireNonNull(taskCancelRetry, "taskCancelRetry must not be null");
 	}
 
 	/**
@@ -150,16 +168,21 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if newly disabled
 	 */
 	public boolean disable() {
-		return atomic(() -> {
+		ScheduledFuture<?> previous;
+		lock.lock();
+		try {
 			if (State.ENABLED != state) {
 				return false;
 			}
 			state = State.DISABLED;
 			nextTask = null;
-			cancelScheduledTask();
+			previous = detachScheduledTask();
 			interruptRunningTask();
-			return true;
-		});
+		} finally {
+			lock.unlock();
+		}
+		cancel(previous);
+		return true;
 	}
 
 	/**
@@ -171,18 +194,23 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	public boolean execute(final Runnable task) {
 		Objects.requireNonNull(task, "task must not be null");
 		Runnable current;
+		ScheduledFuture<?> previous;
 		lock.lock();
 		try {
 			if (State.ENABLED != state) {
 				return false;
 			}
-			cancelScheduledTask();
+			previous = detachScheduledTask();
 			nextTask = task;
 			current = startNextTask();
 		} finally {
 			lock.unlock();
 		}
-		runTasks(current);
+		try {
+			cancel(previous);
+		} finally {
+			runTasks(current);
+		}
 		return true;
 	}
 
@@ -197,7 +225,9 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	public boolean schedule(final Runnable task, final Duration delay) {
 		Objects.requireNonNull(task, "task must not be null");
 		Objects.requireNonNull(delay, "delay must not be null");
-		return atomic(() -> {
+		ScheduledFuture<?> previous;
+		lock.lock();
+		try {
 			if (State.ENABLED != state) {
 				return false;
 			}
@@ -206,12 +236,15 @@ public class ManagedTaskExecutor implements AutoCloseable {
 			}
 			long version = scheduleVersion + 1;
 			ScheduledFuture<?> future = scheduler.schedule(() -> executeScheduled(version), delay.toNanos(), TimeUnit.NANOSECONDS);
-			cancelScheduledTask();
+			previous = detachScheduledTask();
 			scheduleVersion = version;
 			scheduledTask = future;
 			nextTask = task;
-			return true;
-		});
+		} finally {
+			lock.unlock();
+		}
+		cancel(previous);
+		return true;
 	}
 
 	/**
@@ -270,22 +303,41 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return the next task to run, or null
 	 */
 	private Runnable finishExecution(final boolean completed) {
-		return atomic(() -> {
+		if (completed) {
+			return atomic(() -> {
+				runningThread = null;
+				return startNextTask();
+			});
+		}
+		ScheduledFuture<?> previous = atomic(() -> {
 			runningThread = null;
-			if (!completed) {
-				nextTask = null;
-				cancelScheduledTask();
-			}
-			return startNextTask();
+			nextTask = null;
+			return detachScheduledTask();
 		});
+		cancel(previous);
+		return null;
 	}
 
 	/**
-	 * Cancels the waiting future without interrupting running tasks. Called while holding the lock.
+	 * Detaches the waiting future. Called while holding the lock.
+	 *
+	 * @return the previous scheduled future, or null
 	 */
-	private void cancelScheduledTask() {
-		Futures.cancel(scheduledTask, false);
+	private ScheduledFuture<?> detachScheduledTask() {
+		ScheduledFuture<?> previous = scheduledTask;
 		scheduledTask = null;
+		return previous;
+	}
+
+	/**
+	 * Cancels a detached future outside the lock, without interrupting running tasks.
+	 *
+	 * @param task the detached future
+	 */
+	private void cancel(final ScheduledFuture<?> task) {
+		if (Futures.isNotDone(task)) {
+			Futures.cancel(task, false, taskCancelRetry);
+		}
 	}
 
 	/**
@@ -373,14 +425,16 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 */
 	@Override
 	public void close() {
-		atomic(() -> {
+		ScheduledFuture<?> previous = atomic(() -> {
 			if (State.CLOSED == state) {
-				return;
+				return null;
 			}
 			state = State.CLOSED;
 			nextTask = null;
-			cancelScheduledTask();
+			ScheduledFuture<?> task = detachScheduledTask();
 			interruptRunningTask();
+			return task;
 		});
+		cancel(previous);
 	}
 }
