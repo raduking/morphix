@@ -22,6 +22,7 @@ import java.util.function.Supplier;
 
 import org.morphix.async.Futures;
 import org.morphix.lang.Nullables;
+import org.morphix.lang.resource.ScopedResource;
 import org.morphix.lang.retry.Retry;
 import org.morphix.reflection.Constructors;
 
@@ -82,9 +83,9 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	}
 
 	/**
-	 * The externally managed scheduler, or null for synchronous execution only.
+	 * The scoped scheduler, or null for synchronous execution only.
 	 */
-	private final ScheduledExecutorService scheduler;
+	private final ScopedResource<ScheduledExecutorService> scheduler;
 
 	/**
 	 * Whether to interrupt the running task on disable or close.
@@ -225,6 +226,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if accepted, false if disabled or closed
 	 * @throws IllegalStateException if no scheduler was supplied
 	 */
+	@SuppressWarnings("resource")
 	public boolean schedule(final Runnable task, final Duration delay) {
 		Objects.requireNonNull(task, "task must not be null");
 		Objects.requireNonNull(delay, "delay must not be null");
@@ -238,7 +240,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 				throw new IllegalStateException("No scheduler configured");
 			}
 			long version = scheduleVersion + 1;
-			ScheduledFuture<?> future = scheduler.schedule(() -> executeScheduled(version), delay.toNanos(), TimeUnit.NANOSECONDS);
+			ScheduledFuture<?> future = scheduler.unwrap().schedule(() -> executeScheduled(version), delay.toNanos(), TimeUnit.NANOSECONDS);
 			previous = detachScheduledTask();
 			scheduleVersion = version;
 			scheduledTask = future;
@@ -436,21 +438,45 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	}
 
 	/**
-	 * Permanently disables admission and discards pending work, optionally interrupting the running task.
+	 * Permanently disables admission, discards pending work and shuts down the scheduler if managed.
+	 * The shutdown does not wait for termination, allowing a running task to close its own executor.
 	 */
 	@Override
 	public void close() {
-		ScheduledFuture<?> previous = atomic(() -> {
+		ScheduledFuture<?> previous;
+		lock.lock();
+		try {
 			if (State.CLOSED == state) {
-				return null;
+				return;
 			}
 			state = State.CLOSED;
 			nextTask = null;
-			ScheduledFuture<?> task = detachScheduledTask();
+			previous = detachScheduledTask();
 			interruptRunningTask();
-			return task;
-		});
-		cancel(previous);
+		} finally {
+			lock.unlock();
+		}
+		try {
+			cancel(previous);
+		} finally {
+			closeScheduler();
+		}
+	}
+
+	/**
+	 * Shuts down the scheduler if managed, without waiting for its termination.
+	 */
+	@SuppressWarnings("resource")
+	private void closeScheduler() {
+		if (null != scheduler) {
+			try {
+				scheduler.closeIfManaged(() -> scheduler.unwrap().shutdown());
+			} catch (RuntimeException e) {
+				throw e;
+			} catch (Exception e) {
+				throw new IllegalStateException("Cannot close scheduler", e);
+			}
+		}
 	}
 
 	/**
@@ -461,9 +487,9 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	public static class Builder {
 
 		/**
-		 * Externally managed scheduler. Optional, defaults to synchronous execution only.
+		 * Scoped scheduler. Optional, defaults to synchronous execution only.
 		 */
-		private ScheduledExecutorService scheduler;
+		private ScopedResource<ScheduledExecutorService> scheduler;
 
 		/**
 		 * Retry strategy for scheduled task cancellation. Optional, defaults to no retry.
@@ -492,12 +518,12 @@ public class ManagedTaskExecutor implements AutoCloseable {
 		}
 
 		/**
-		 * Sets the externally managed scheduler for executing delayed tasks.
+		 * Sets the scoped scheduler for executing delayed tasks.
 		 *
 		 * @param scheduler the scheduler, must not be null
 		 * @return this builder for chaining
 		 */
-		public Builder scheduler(final ScheduledExecutorService scheduler) {
+		public Builder scheduler(final ScopedResource<ScheduledExecutorService> scheduler) {
 			this.scheduler = Objects.requireNonNull(scheduler, "scheduler must not be null");
 			return this;
 		}
