@@ -21,15 +21,14 @@ import static org.mockito.Mockito.verify;
 
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.morphix.lang.function.Runnables;
-import org.morphix.lang.thread.ManagedTaskExecutor.ExecutionPolicy;
 
 /**
  * Test class for {@link ManagedTaskExecutor}.
@@ -41,12 +40,11 @@ class ManagedTaskExecutorTest {
 	private static final String TEST_EXCEPTION_MESSAGE = "Expected test exception";
 
 	@Test
-	void shouldBeDisabledAndSequentialByDefault() {
+	void shouldBeDisabledByDefault() {
 		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
 			assertThat(executor.isDisabled(), is(true));
 			assertThat(executor.isRunning(), is(false));
 			assertThat(executor.isClosed(), is(false));
-			assertThat(executor.getExecutionPolicy(), is(ExecutionPolicy.SEQUENTIAL));
 		}
 	}
 
@@ -258,40 +256,6 @@ class ManagedTaskExecutorTest {
 	}
 
 	@Test
-	@Timeout(10)
-	void shouldAllowConcurrentExecutions() throws Exception {
-		CountDownLatch started = new CountDownLatch(2);
-		CountDownLatch finish = new CountDownLatch(1);
-		CountDownLatch ended = new CountDownLatch(1);
-
-		try (ManagedTaskExecutor executor = new ManagedTaskExecutor(ExecutionPolicy.CONCURRENT);
-				var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-			executor.enable();
-			try {
-				Runnable task = () -> {
-					started.countDown();
-					await(finish);
-					ended.countDown();
-				};
-				Future<Boolean> first = workers.submit(() -> executor.execute(task));
-				Future<Boolean> second = workers.submit(() -> executor.execute(task));
-
-				assertThat(started.await(5, TimeUnit.SECONDS), is(true));
-				assertThat(executor.isRunning(), is(true));
-				assertThat(executor.isPending(), is(false));
-				finish.countDown();
-
-				assertThat(first.get(5, TimeUnit.SECONDS), is(true));
-				assertThat(second.get(5, TimeUnit.SECONDS), is(true));
-				assertThat(executor.isRunning(), is(false));
-			} finally {
-				finish.countDown();
-			}
-		}
-		Threads.safeWait(ended);
-	}
-
-	@Test
 	void shouldRetainRunningOwnershipWhenClosedFromTask() {
 		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
 			executor.enable();
@@ -382,24 +346,40 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	@Timeout(10)
-	void shouldScheduleConcurrentTasksIndependently() throws Exception {
-		try (var scheduler = new ScheduledThreadPoolExecutor(2);
-				ManagedTaskExecutor executor = new ManagedTaskExecutor(ExecutionPolicy.CONCURRENT, scheduler)) {
-			CountDownLatch started = new CountDownLatch(2);
-			CountDownLatch finish = new CountDownLatch(1);
+	void shouldReplaceDelayedTaskWithImmediateTask() {
+		try (var scheduler = new ScheduledThreadPoolExecutor(1);
+				ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler)) {
+			Runnable replaced = mock(Runnable.class);
+			Runnable latest = mock(Runnable.class);
 			executor.enable();
-			Runnable task = () -> {
-				started.countDown();
-				await(finish);
-			};
-			try {
-				assertThat(executor.schedule(task, Duration.ZERO), is(true));
-				assertThat(executor.schedule(task, Duration.ZERO), is(true));
-				assertThat(started.await(5, TimeUnit.SECONDS), is(true));
-				assertThat(executor.isNotScheduled(), is(true));
-			} finally {
-				finish.countDown();
-			}
+
+			assertThat(executor.schedule(replaced, Duration.ofDays(1)), is(true));
+			assertThat(executor.execute(latest), is(true));
+
+			verify(replaced, never()).run();
+			verify(latest).run();
+			assertThat(executor.isNotScheduled(), is(true));
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	void shouldReplaceImmediatePendingTaskWithDelayedTask() {
+		try (var scheduler = new ScheduledThreadPoolExecutor(1);
+				ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler)) {
+			Runnable replaced = mock(Runnable.class);
+			Runnable latest = mock(Runnable.class);
+			executor.enable();
+
+			executor.execute(() -> {
+				assertThat(executor.execute(replaced), is(true));
+				assertThat(executor.schedule(latest, Duration.ofDays(1)), is(true));
+			});
+
+			verify(replaced, never()).run();
+			verify(latest, never()).run();
+			assertThat(executor.isRunning(), is(false));
+			assertThat(executor.isScheduled(), is(true));
 		}
 	}
 
