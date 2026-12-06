@@ -1649,18 +1649,22 @@ class ReschedulingTaskTest {
 		@Timeout(10)
 		@SuppressWarnings("resource")
 		void shouldNotStartAnotherExecutionWhenReenabledWhileRunning() throws Exception {
-			CountDownLatch started = new CountDownLatch(1);
-			CountDownLatch finish = new CountDownLatch(1);
-			AtomicInteger executions = new AtomicInteger();
 			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
 			ScheduledFuture<?> future = mock(ScheduledFuture.class);
 			doReturn(future).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+
+			CountDownLatch started = new CountDownLatch(1);
+			CountDownLatch finish = new CountDownLatch(1);
+			CountDownLatch ended = new CountDownLatch(1);
+			AtomicInteger executions = new AtomicInteger();
+
 			ReschedulingTask task = ReschedulingTask.builder()
 					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
 					.task(() -> {
 						if (1 == executions.incrementAndGet()) {
 							started.countDown();
 							Threads.safeWait(finish);
+							ended.countDown();
 						}
 					})
 					.nextDelay(Duration.ofHours(1))
@@ -1683,6 +1687,7 @@ class ReschedulingTaskTest {
 					finish.countDown();
 				}
 			}
+			Threads.safeWait(ended);
 		}
 
 		@Test
