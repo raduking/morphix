@@ -14,6 +14,7 @@ package org.morphix.lang.thread;
 
 import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 import org.morphix.reflection.Constructors;
 
@@ -128,8 +129,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @throws IllegalStateException if closed
 	 */
 	public boolean enable() {
-		lock.lock();
-		try {
+		return atomic(() -> {
 			if (State.CLOSED == state) {
 				throw new IllegalStateException("Cannot enable a closed managed task executor");
 			}
@@ -138,9 +138,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 			}
 			state = State.ENABLED;
 			return true;
-		} finally {
-			lock.unlock();
-		}
+		});
 	}
 
 	/**
@@ -149,16 +147,13 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if newly disabled
 	 */
 	public boolean disable() {
-		lock.lock();
-		try {
+		return atomic(() -> {
 			if (State.ENABLED != state) {
 				return false;
 			}
 			state = State.DISABLED;
 			return true;
-		} finally {
-			lock.unlock();
-		}
+		});
 	}
 
 	/**
@@ -186,8 +181,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if admitted
 	 */
 	private boolean startExecution() {
-		lock.lock();
-		try {
+		return atomic(() -> {
 			if (State.ENABLED != state) {
 				return false;
 			}
@@ -196,21 +190,16 @@ public class ManagedTaskExecutor implements AutoCloseable {
 			}
 			++running;
 			return true;
-		} finally {
-			lock.unlock();
-		}
+		});
 	}
 
 	/**
 	 * Releases execution ownership after a task returns or throws.
 	 */
 	private void finishExecution() {
-		lock.lock();
-		try {
+		atomic(() -> {
 			--running;
-		} finally {
-			lock.unlock();
-		}
+		});
 	}
 
 	/**
@@ -219,12 +208,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if enabled
 	 */
 	public boolean isEnabled() {
-		lock.lock();
-		try {
-			return State.ENABLED == state;
-		} finally {
-			lock.unlock();
-		}
+		return atomic(() -> State.ENABLED == state);
 	}
 
 	/**
@@ -242,12 +226,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if running
 	 */
 	public boolean isRunning() {
-		lock.lock();
-		try {
-			return 0 != running;
-		} finally {
-			lock.unlock();
-		}
+		return atomic(() -> 0 != running);
 	}
 
 	/**
@@ -256,12 +235,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if closed
 	 */
 	public boolean isClosed() {
-		lock.lock();
-		try {
-			return State.CLOSED == state;
-		} finally {
-			lock.unlock();
-		}
+		return atomic(() -> State.CLOSED == state);
 	}
 
 	/**
@@ -273,16 +247,21 @@ public class ManagedTaskExecutor implements AutoCloseable {
 		return executionPolicy;
 	}
 
+	private <T> T atomic(final Supplier<T> supplier) {
+		return Synchronized.with(lock, supplier);
+	}
+
+	private void atomic(final Runnable runnable) {
+		Synchronized.with(lock, runnable);
+	}
+
 	/**
 	 * Permanently disables admission. Admitted tasks retain ownership until they finish.
 	 */
 	@Override
 	public void close() {
-		lock.lock();
-		try {
+		Synchronized.with(lock, () -> {
 			state = State.CLOSED;
-		} finally {
-			lock.unlock();
-		}
+		});
 	}
 }
