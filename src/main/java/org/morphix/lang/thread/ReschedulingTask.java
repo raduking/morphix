@@ -42,9 +42,9 @@ import org.morphix.reflection.Constructors;
  * <p>
  * Enabling the task will start the task execution on the same thread that called {@link #enable()} and rescheduling
  * will be done on a separate thread managed by the provided {@link ScheduledExecutorService}. If a refresh is already
- * running, enabling permits it to reschedule rather than starting another refresh. Disabling it will stop
- * any future executions and cancel any currently scheduled task. The task also provides a close method to clean up
- * resources when it is no longer needed.
+ * running, enabling permits it to reschedule rather than starting another refresh. Disabling it will stop any future
+ * executions and cancel any currently scheduled task. The task also provides a close method to clean up resources when
+ * it is no longer needed.
  * <p>
  * Whether the task is enabled and whether a scheduler future is still pending are separate concerns. The task may be
  * enabled with no pending future while the initial refresh runs on the thread that called {@link #enable()}, or after a
@@ -58,6 +58,8 @@ public class ReschedulingTask implements AutoCloseable {
 
 	/**
 	 * Lifecycle states. A closed task cannot be enabled again.
+	 *
+	 * @author Radu Sebastian LAZIN
 	 */
 	private enum State {
 
@@ -345,12 +347,12 @@ public class ReschedulingTask implements AutoCloseable {
 	private void execute() {
 		State previous = state.compareAndExchange(State.ENABLED, State.ENABLED_RUNNING);
 		if (State.ENABLED != previous) {
-			switch (previous) {
-				case ENABLED_RUNNING -> logger.debug("[{}] Task is already running, skipping execution.", name);
-				case DISABLED_RUNNING -> logger.debug("[{}] Scheduler is disabled and task is still running, skipping execution.", name);
-				case CLOSED -> logger.debug("[{}] Scheduler is closed, skipping execution.", name);
-				default -> logger.debug("[{}] Scheduler is disabled, skipping execution.", name);
-			}
+			logger.debug(switch (previous) {
+				case CLOSED -> "[{}] Scheduler is closed, skipping execution.";
+				case ENABLED_RUNNING -> "[{}] Task is already running, skipping execution.";
+				case DISABLED_RUNNING -> "[{}] Scheduler is disabled and task is still running, skipping execution.";
+				default -> "[{}] Scheduler is disabled, skipping execution.";
+			}, name);
 			return;
 		}
 		ScheduledFuture<?> tracked = scheduledTask.get();
