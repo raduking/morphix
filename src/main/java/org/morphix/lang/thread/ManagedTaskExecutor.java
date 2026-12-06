@@ -172,20 +172,20 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if newly disabled
 	 */
 	public boolean disable() {
-		ScheduledFuture<?> previous;
-		lock.lock();
-		try {
+		Runnable afterDisable = atomic(() -> {
 			if (State.ENABLED != state) {
-				return false;
+				return null;
 			}
 			state = State.DISABLED;
 			nextTask = null;
-			previous = detachScheduledTask();
+			ScheduledFuture<?> previous = detachScheduledTask();
 			interruptRunningTask();
-		} finally {
-			lock.unlock();
+			return () -> cancel(previous);
+		});
+		if (null == afterDisable) {
+			return false;
 		}
-		cancel(previous);
+		afterDisable.run();
 		return true;
 	}
 
@@ -197,24 +197,25 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 */
 	public boolean execute(final Runnable task) {
 		Objects.requireNonNull(task, "task must not be null");
-		Runnable current;
-		ScheduledFuture<?> previous;
-		lock.lock();
-		try {
+		Runnable execution = atomic(() -> {
 			if (State.ENABLED != state) {
-				return false;
+				return null;
 			}
-			previous = detachScheduledTask();
+			ScheduledFuture<?> previous = detachScheduledTask();
 			nextTask = task;
-			current = startNextTask();
-		} finally {
-			lock.unlock();
+			Runnable current = startNextTask();
+			return () -> {
+				try {
+					cancel(previous);
+				} finally {
+					runTasks(current);
+				}
+			};
+		});
+		if (null == execution) {
+			return false;
 		}
-		try {
-			cancel(previous);
-		} finally {
-			runTasks(current);
-		}
+		execution.run();
 		return true;
 	}
 
@@ -230,25 +231,25 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	public boolean schedule(final Runnable task, final Duration delay) {
 		Objects.requireNonNull(task, "task must not be null");
 		Objects.requireNonNull(delay, "delay must not be null");
-		ScheduledFuture<?> previous;
-		lock.lock();
-		try {
+		Runnable afterSchedule = atomic(() -> {
 			if (State.ENABLED != state) {
-				return false;
+				return null;
 			}
 			if (null == scheduler) {
 				throw new IllegalStateException("No scheduler configured");
 			}
 			long version = scheduleVersion + 1;
 			ScheduledFuture<?> future = scheduler.unwrap().schedule(() -> executeScheduled(version), delay.toNanos(), TimeUnit.NANOSECONDS);
-			previous = detachScheduledTask();
+			ScheduledFuture<?> previous = detachScheduledTask();
 			scheduleVersion = version;
 			scheduledTask = future;
 			nextTask = task;
-		} finally {
-			lock.unlock();
+			return () -> cancel(previous);
+		});
+		if (null == afterSchedule) {
+			return false;
 		}
-		cancel(previous);
+		afterSchedule.run();
 		return true;
 	}
 
@@ -444,24 +445,25 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 */
 	@Override
 	public void close() {
-		ScheduledFuture<?> previous;
-		lock.lock();
-		try {
+		Runnable afterClose = atomic(() -> {
 			if (State.CLOSED == state) {
-				return;
+				return null;
 			}
 			state = State.CLOSED;
 			nextTask = null;
-			previous = detachScheduledTask();
+			ScheduledFuture<?> previous = detachScheduledTask();
 			interruptRunningTask();
-		} finally {
-			lock.unlock();
-		}
-		boolean canceled = false;
-		try {
-			canceled = cancel(previous);
-		} finally {
-			closeScheduler(canceled);
+			return () -> {
+				boolean canceled = false;
+				try {
+					canceled = cancel(previous);
+				} finally {
+					closeScheduler(canceled);
+				}
+			};
+		});
+		if (null != afterClose) {
+			afterClose.run();
 		}
 	}
 
