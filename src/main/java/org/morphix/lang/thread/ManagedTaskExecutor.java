@@ -108,9 +108,9 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	private int running;
 
 	/**
-	 * The latest pending sequential task, guarded by {@link #lock}.
+	 * The next sequential task to execute, guarded by {@link #lock}.
 	 */
-	private Runnable pendingTask;
+	private Runnable nextTask;
 
 	/**
 	 * Creates a disabled executor with the default execution policy.
@@ -158,7 +158,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 				return false;
 			}
 			state = State.DISABLED;
-			pendingTask = null;
+			nextTask = null;
 			return true;
 		});
 	}
@@ -179,7 +179,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 				return false;
 			}
 			if (ExecutionPolicy.SEQUENTIAL == executionPolicy && 0 != running) {
-				pendingTask = task;
+				nextTask = task;
 				return true;
 			}
 			++running;
@@ -208,8 +208,8 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 */
 	private Runnable finishExecution(final boolean completed) {
 		return atomic(() -> {
-			Runnable next = completed ? pendingTask : null;
-			pendingTask = null;
+			Runnable next = completed ? nextTask : null;
+			nextTask = null;
 			if (null == next) {
 				--running;
 			}
@@ -223,7 +223,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if a task is pending
 	 */
 	public boolean isPending() {
-		return atomic(() -> null != pendingTask);
+		return atomic(() -> null != nextTask);
 	}
 
 	/**
@@ -286,7 +286,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	public void close() {
 		atomic(() -> {
 			state = State.CLOSED;
-			pendingTask = null;
+			nextTask = null;
 		});
 	}
 }
