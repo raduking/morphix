@@ -68,7 +68,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	/**
 	 * Identifies the current scheduled submission, guarded by {@link #lock}.
 	 */
-	private long scheduledGeneration;
+	private long scheduleVersion;
 
 	/**
 	 * Guards lifecycle and execution ownership. Never held while running a task.
@@ -184,10 +184,10 @@ public class ManagedTaskExecutor implements AutoCloseable {
 			if (null == scheduler) {
 				throw new IllegalStateException("No scheduler configured");
 			}
-			long generation = scheduledGeneration + 1;
-			ScheduledFuture<?> future = scheduler.schedule(() -> executeScheduled(generation), delay.toNanos(), TimeUnit.NANOSECONDS);
+			long version = scheduleVersion + 1;
+			ScheduledFuture<?> future = scheduler.schedule(() -> executeScheduled(version), delay.toNanos(), TimeUnit.NANOSECONDS);
 			cancelScheduledTask();
-			scheduledGeneration = generation;
+			scheduleVersion = version;
 			scheduledTask = future;
 			nextTask = task;
 			return true;
@@ -197,11 +197,11 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	/**
 	 * Makes the scheduled task eligible and starts it if idle.
 	 *
-	 * @param generation scheduled submission identity
+	 * @param version scheduled submission identity
 	 */
-	private void executeScheduled(final long generation) {
+	private void executeScheduled(final long version) {
 		Runnable task = atomic(() -> {
-			if (generation != scheduledGeneration || null == scheduledTask) {
+			if (version != scheduleVersion || null == scheduledTask) {
 				return null;
 			}
 			scheduledTask = null;
