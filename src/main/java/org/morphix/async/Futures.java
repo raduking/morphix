@@ -49,4 +49,14 @@ public final class Futures {
 	public static boolean isNotDone(final Future<?> task) {
 		return !isDone(task);
 	}
+	/**
+	 * Attempts to cancel the given task if it is not {@code null}.
+	 *
+	 * @param task the task to cancel
+	 * @param interrupt whether to interrupt the thread executing the task
+	 * @return true if cancellation succeeded, false otherwise
+	 */
+	public static boolean cancel(final Future<?> task, final boolean interrupt) {
+		return null != task && task.cancel(interrupt);
+	}
 }
