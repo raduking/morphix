@@ -93,7 +93,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	private final boolean interruptOnCancel;
 
 	/**
-	 * Retry policy for cancelling a detached scheduled task.
+	 * Retry policy for canceling a detached scheduled task.
 	 */
 	private final Retry taskCancelRetry;
 
@@ -438,8 +438,8 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	}
 
 	/**
-	 * Permanently disables admission, discards pending work and shuts down the scheduler if managed.
-	 * The shutdown does not wait for termination, allowing a running task to close its own executor.
+	 * Permanently disables admission, discards pending work and shuts down the scheduler if managed. The shutdown does not
+	 * wait for termination, allowing a running task to close its own executor.
 	 */
 	@Override
 	public void close() {

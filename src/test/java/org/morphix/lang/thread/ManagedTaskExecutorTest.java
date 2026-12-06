@@ -279,9 +279,12 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	@Timeout(10)
+	@SuppressWarnings("resource")
 	void shouldScheduleTaskForDelayedExecution() throws Exception {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).build()) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+						.scheduler(ScopedResource.unmanaged(scheduler))
+						.build()) {
 			CountDownLatch ran = new CountDownLatch(1);
 			executor.enable();
 
@@ -293,9 +296,12 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	@Timeout(10)
+	@SuppressWarnings("resource")
 	void shouldReplaceScheduledTaskInSequentialMode() throws Exception {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).build()) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+						.scheduler(ScopedResource.unmanaged(scheduler))
+						.build()) {
 			Runnable replaced = mock(Runnable.class);
 			CountDownLatch ran = new CountDownLatch(1);
 			executor.enable();
@@ -319,7 +325,9 @@ class ManagedTaskExecutorTest {
 		when(scheduler.schedule(callbacks.capture(), anyLong(), any(TimeUnit.class)))
 				.thenAnswer(invocation -> callbacks.getAllValues().size() == 1 ? firstFuture : secondFuture);
 
-		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).build()) {
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+				.scheduler(ScopedResource.unmanaged(scheduler))
+				.build()) {
 			Runnable first = mock(Runnable.class);
 			Runnable second = mock(Runnable.class);
 			executor.enable();
@@ -344,9 +352,12 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	@Timeout(10)
+	@SuppressWarnings("resource")
 	void shouldRetainDelayedTaskUntilRunningTaskFinishes() throws Exception {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).build()) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+						.scheduler(ScopedResource.unmanaged(scheduler))
+						.build()) {
 			Runnable next = mock(Runnable.class);
 			executor.enable();
 
@@ -368,9 +379,12 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	@Timeout(10)
+	@SuppressWarnings("resource")
 	void shouldCancelScheduledTaskWhenDisabled() {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).build()) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+						.scheduler(ScopedResource.unmanaged(scheduler))
+						.build()) {
 			scheduler.setRemoveOnCancelPolicy(true);
 			Runnable task = mock(Runnable.class);
 			executor.enable();
@@ -386,9 +400,12 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	@Timeout(10)
+	@SuppressWarnings("resource")
 	void shouldReplaceDelayedTaskWithImmediateTask() {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).build()) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+						.scheduler(ScopedResource.unmanaged(scheduler))
+						.build()) {
 			Runnable replaced = mock(Runnable.class);
 			Runnable latest = mock(Runnable.class);
 			executor.enable();
@@ -404,9 +421,12 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	@Timeout(10)
+	@SuppressWarnings("resource")
 	void shouldReplaceImmediatePendingTaskWithDelayedTask() {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).build()) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+						.scheduler(ScopedResource.unmanaged(scheduler))
+						.build()) {
 			Runnable replaced = mock(Runnable.class);
 			Runnable latest = mock(Runnable.class);
 			executor.enable();
@@ -424,9 +444,12 @@ class ManagedTaskExecutorTest {
 	}
 
 	@Test
+	@SuppressWarnings("resource")
 	void shouldCancelScheduledTasksOnCloseWithoutClosingScheduler() {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).build()) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+						.scheduler(ScopedResource.unmanaged(scheduler))
+						.build()) {
 			scheduler.setRemoveOnCancelPolicy(true);
 			executor.enable();
 			assertThat(executor.schedule(Runnables.doNothing(), Duration.ofDays(1)), is(true));
@@ -447,7 +470,9 @@ class ManagedTaskExecutorTest {
 		CountDownLatch interrupted = new CountDownLatch(1);
 		CountDownLatch finish = new CountDownLatch(1);
 
-		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().interruptOnCancel(true).build();
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+				.interruptOnCancel(true)
+				.build();
 				var workers = Executors.newVirtualThreadPerTaskExecutor()) {
 			executor.enable();
 			try {
@@ -478,13 +503,17 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	@Timeout(10)
+	@SuppressWarnings("resource")
 	void shouldInterruptScheduledExecutionOnCloseWhenConfigured() throws Exception {
 		CountDownLatch started = new CountDownLatch(1);
 		CountDownLatch interrupted = new CountDownLatch(1);
 		CountDownLatch finish = new CountDownLatch(1);
 
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).interruptOnCancel(true).build()) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+						.scheduler(ScopedResource.unmanaged(scheduler))
+						.interruptOnCancel(true)
+						.build()) {
 			executor.enable();
 			try {
 				assertThat(executor.schedule(() -> {
@@ -512,6 +541,7 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	@Timeout(10)
+	@SuppressWarnings("resource")
 	void shouldCloseManagedScheduler() throws Exception {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
 				ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
@@ -532,6 +562,7 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	@Timeout(10)
+	@SuppressWarnings("resource")
 	void shouldAllowScheduledTaskToCloseItsManagedExecutor() throws Exception {
 		CountDownLatch closed = new CountDownLatch(1);
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
