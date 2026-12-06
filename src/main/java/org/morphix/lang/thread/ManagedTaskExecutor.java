@@ -437,9 +437,10 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	}
 
 	/**
-	 * Permanently disables admission, discards pending work and shuts down the scheduler if managed. The shutdown does not
-	 * wait for termination, allowing a running task to close its own executor. If cancellation fails, forced shutdown
-	 * may interrupt scheduler threads regardless of the interrupt-on-cancel configuration.
+	 * Permanently disables admission, discards pending work and shuts down the scheduler if managed.
+	 * <p>
+	 * The shutdown does not wait for termination, allowing a running task to close its own executor. If cancellation fails,
+	 * forced shutdown may interrupt scheduler threads regardless of the interrupt-on-cancel configuration.
 	 */
 	@Override
 	public void close() {
@@ -465,28 +466,29 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	}
 
 	/**
-	 * Shuts down the scheduler if managed, without waiting for its termination. If cancellation failed, forces shutdown
-	 * to prevent delayed callbacks from keeping the scheduler alive.
+	 * Shuts down the scheduler if managed, without waiting for its termination. If cancellation failed, forces shutdown to
+	 * prevent delayed callbacks from keeping the scheduler alive.
 	 *
 	 * @param canceled whether the scheduled task was successfully canceled or already done
 	 */
 	@SuppressWarnings("resource")
 	private void closeScheduler(final boolean canceled) {
-		if (null != scheduler) {
-			try {
-				scheduler.closeIfManaged(() -> {
-					ScheduledExecutorService executor = scheduler.unwrap();
-					if (canceled) {
-						executor.shutdown();
-					} else {
-						executor.shutdownNow();
-					}
-				});
-			} catch (RuntimeException e) {
-				throw e;
-			} catch (Exception e) {
-				throw new IllegalStateException("Cannot close scheduler", e);
-			}
+		if (null == scheduler) {
+			return;
+		}
+		try {
+			scheduler.closeIfManaged(() -> {
+				ScheduledExecutorService executor = scheduler.unwrap();
+				if (canceled) {
+					executor.shutdown();
+				} else {
+					executor.shutdownNow();
+				}
+			});
+		} catch (RuntimeException e) {
+			throw e;
+		} catch (Exception e) {
+			throw new IllegalStateException("Cannot close scheduler", e);
 		}
 	}
 
