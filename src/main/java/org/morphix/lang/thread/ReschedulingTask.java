@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
+import org.morphix.async.Futures;
 import org.morphix.lang.Comparables;
 import org.morphix.lang.Messages;
 import org.morphix.lang.Nullables;
@@ -470,7 +471,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if the task is not scheduled, false if it is scheduled and not done
 	 */
 	public static boolean isDone(final ScheduledFuture<?> task) {
-		return null == task || task.isDone();
+		return Futures.isDone(task);
 	}
 
 	/**

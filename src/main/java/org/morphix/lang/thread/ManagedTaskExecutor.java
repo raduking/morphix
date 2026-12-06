@@ -20,6 +20,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
+import org.morphix.async.Futures;
+
 /**
  * Manages the lifecycle and sequential execution of tasks.
  * <p>
@@ -277,7 +279,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if a scheduled task is waiting
 	 */
 	public boolean isScheduled() {
-		return atomic(() -> null != scheduledTask && !scheduledTask.isDone());
+		return atomic(() -> Futures.isNotDone(scheduledTask));
 	}
 
 	/**
