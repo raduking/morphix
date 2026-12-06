@@ -12,7 +12,13 @@
  */
 package org.morphix.lang.thread;
 
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
@@ -93,6 +99,16 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	private final ExecutionPolicy executionPolicy;
 
 	/**
+	 * The externally managed scheduler, or null for synchronous execution only.
+	 */
+	private final ScheduledExecutorService scheduler;
+
+	/**
+	 * Scheduled tasks waiting for admission, guarded by {@link #lock}.
+	 */
+	private final Map<Object, ScheduledFuture<?>> scheduledTasks = new HashMap<>();
+
+	/**
 	 * Guards lifecycle and execution ownership. Never held while running a task.
 	 */
 	private final ReentrantLock lock = new ReentrantLock();
@@ -125,7 +141,28 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @param executionPolicy the execution policy
 	 */
 	public ManagedTaskExecutor(final ExecutionPolicy executionPolicy) {
+		this(executionPolicy, null);
+	}
+
+	/**
+	 * Creates a disabled executor with the supplied scheduler and default execution policy.
+	 *
+	 * @param scheduler externally managed scheduler
+	 */
+	public ManagedTaskExecutor(final ScheduledExecutorService scheduler) {
+		this(Default.EXECUTION_POLICY, scheduler);
+	}
+
+	/**
+	 * Creates a disabled executor with the supplied execution policy and scheduler.
+	 * The scheduler is not shut down by this executor.
+	 *
+	 * @param executionPolicy the execution policy
+	 * @param scheduler externally managed scheduler, or null for synchronous execution only
+	 */
+	public ManagedTaskExecutor(final ExecutionPolicy executionPolicy, final ScheduledExecutorService scheduler) {
 		this.executionPolicy = Objects.requireNonNull(executionPolicy, "executionPolicy must not be null");
+		this.scheduler = scheduler;
 	}
 
 	/**
@@ -159,6 +196,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 			}
 			state = State.DISABLED;
 			nextTask = null;
+			cancelScheduledTasks();
 			return true;
 		});
 	}
@@ -173,10 +211,58 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 */
 	public boolean execute(final Runnable task) {
 		Objects.requireNonNull(task, "task must not be null");
+		return execute(task, null);
+	}
+
+	/**
+	 * Schedules execution after the supplied delay. In sequential mode, replaces the previous waiting task.
+	 *
+	 * @param task the task to execute
+	 * @param delay delay measured from submission
+	 * @return true if accepted, false if disabled or closed
+	 * @throws IllegalStateException if no scheduler was supplied
+	 */
+	public boolean schedule(final Runnable task, final Duration delay) {
+		Objects.requireNonNull(task, "task must not be null");
+		Objects.requireNonNull(delay, "delay must not be null");
+		return atomic(() -> {
+			if (State.ENABLED != state) {
+				return false;
+			}
+			if (null == scheduler) {
+				throw new IllegalStateException("No scheduler configured");
+			}
+			Object token = new Object();
+			ScheduledFuture<?> future = scheduler.schedule(() -> {
+				execute(task, token);
+			}, delay.toNanos(), TimeUnit.NANOSECONDS);
+			if (ExecutionPolicy.SEQUENTIAL == executionPolicy) {
+				cancelScheduledTasks();
+				nextTask = null;
+			}
+			scheduledTasks.put(token, future);
+			return true;
+		});
+	}
+
+	/**
+	 * Admits immediate and scheduled executions through the same path.
+	 *
+	 * @param task the task to execute
+	 * @param token scheduled submission identity, or null for immediate execution
+	 * @return true if accepted
+	 */
+	private boolean execute(final Runnable task, final Object token) {
 		lock.lock();
 		try {
 			if (State.ENABLED != state) {
 				return false;
+			}
+			if (null != token && null == scheduledTasks.remove(token)) {
+				return false;
+			}
+			if (ExecutionPolicy.SEQUENTIAL == executionPolicy) {
+				cancelScheduledTasks();
 			}
 			if (ExecutionPolicy.SEQUENTIAL == executionPolicy && 0 != running) {
 				nextTask = task;
@@ -210,11 +296,42 @@ public class ManagedTaskExecutor implements AutoCloseable {
 		return atomic(() -> {
 			Runnable next = completed ? nextTask : null;
 			nextTask = null;
+			if (!completed && ExecutionPolicy.SEQUENTIAL == executionPolicy) {
+				cancelScheduledTasks();
+			}
 			if (null == next) {
 				--running;
 			}
 			return next;
 		});
+	}
+
+	/**
+	 * Cancels scheduled tasks without interrupting running tasks. Called while holding the lock.
+	 */
+	private void cancelScheduledTasks() {
+		for (ScheduledFuture<?> future : scheduledTasks.values()) {
+			future.cancel(false);
+		}
+		scheduledTasks.clear();
+	}
+
+	/**
+	 * Returns whether a task is waiting for its scheduled execution.
+	 *
+	 * @return true if a scheduled task is waiting
+	 */
+	public boolean isScheduled() {
+		return atomic(() -> scheduledTasks.values().stream().anyMatch(future -> !future.isDone()));
+	}
+
+	/**
+	 * Returns whether no task is waiting for its scheduled execution.
+	 *
+	 * @return true if no task is scheduled
+	 */
+	public boolean isNotScheduled() {
+		return !isScheduled();
 	}
 
 	/**
@@ -287,6 +404,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 		atomic(() -> {
 			state = State.CLOSED;
 			nextTask = null;
+			cancelScheduledTasks();
 		});
 	}
 }
