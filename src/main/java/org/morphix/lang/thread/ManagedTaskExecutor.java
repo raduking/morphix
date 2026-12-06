@@ -422,7 +422,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @param supplier the supplier to execute
 	 * @return the supplier result
 	 */
-	private <T> T atomic(final Supplier<T> supplier) {
+	<T> T atomic(final Supplier<T> supplier) {
 		return Synchronized.with(lock, supplier);
 	}
 
@@ -431,7 +431,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 *
 	 * @param runnable the runnable to execute
 	 */
-	private void atomic(final Runnable runnable) {
+	void atomic(final Runnable runnable) {
 		Synchronized.with(lock, runnable);
 	}
 

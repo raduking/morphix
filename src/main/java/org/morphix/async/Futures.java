@@ -61,6 +61,7 @@ public final class Futures {
 	public static boolean cancel(final Future<?> task, final boolean interrupt) {
 		return null != task && task.cancel(interrupt);
 	}
+
 	/**
 	 * Attempts cancellation until the task is done or the retry policy is exhausted.
 	 *
