@@ -30,7 +30,8 @@ import org.morphix.async.Futures;
  * <p>
  * An idle executor executes on the calling thread. The executor retains only the latest waiting task, which executes
  * when its delay has elapsed and the running task has completed. Disabling, closing or a task failure discards pending
- * work.
+ * work. Interruption on disable or close is optional and cooperative. The executor does not clear a thread's
+ * interrupted status.
  *
  * @author Radu Sebastian LAZIN
  */
@@ -63,6 +64,11 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	private final ScheduledExecutorService scheduler;
 
 	/**
+	 * Whether to interrupt the running task on disable or close.
+	 */
+	private final boolean interruptOnCancel;
+
+	/**
 	 * The future of the next task, while its delay has not been processed, guarded by {@link #lock}.
 	 */
 	private ScheduledFuture<?> scheduledTask;
@@ -83,9 +89,9 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	private State state = State.DISABLED;
 
 	/**
-	 * Whether a task owns execution, guarded by {@link #lock}.
+	 * The thread owning execution, guarded by {@link #lock}.
 	 */
-	private boolean running;
+	private Thread runningThread;
 
 	/**
 	 * The next sequential task to execute, guarded by {@link #lock}.
@@ -105,7 +111,18 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @param scheduler externally managed scheduler, or null for synchronous execution only
 	 */
 	public ManagedTaskExecutor(final ScheduledExecutorService scheduler) {
+		this(scheduler, false);
+	}
+
+	/**
+	 * Creates a disabled executor with configurable interruption on cancellation.
+	 *
+	 * @param scheduler externally managed scheduler, or null for synchronous execution only
+	 * @param interruptOnCancel whether to interrupt the running task on disable or close
+	 */
+	public ManagedTaskExecutor(final ScheduledExecutorService scheduler, final boolean interruptOnCancel) {
 		this.scheduler = scheduler;
+		this.interruptOnCancel = interruptOnCancel;
 	}
 
 	/**
@@ -128,7 +145,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	}
 
 	/**
-	 * Disables admission and discards pending work without interrupting admitted tasks.
+	 * Disables admission and discards pending work, optionally interrupting the running task.
 	 *
 	 * @return true if newly disabled
 	 */
@@ -140,6 +157,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 			state = State.DISABLED;
 			nextTask = null;
 			cancelScheduledTask();
+			interruptRunningTask();
 			return true;
 		});
 	}
@@ -218,12 +236,12 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return the task to run, or null
 	 */
 	private Runnable startNextTask() {
-		if (running || null != scheduledTask || null == nextTask) {
+		if (null != runningThread || null != scheduledTask || null == nextTask) {
 			return null;
 		}
 		Runnable task = nextTask;
 		nextTask = null;
-		running = true;
+		runningThread = Thread.currentThread();
 		return task;
 	}
 
@@ -253,7 +271,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 */
 	private Runnable finishExecution(final boolean completed) {
 		return atomic(() -> {
-			running = false;
+			runningThread = null;
 			if (!completed) {
 				nextTask = null;
 				cancelScheduledTask();
@@ -268,6 +286,15 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	private void cancelScheduledTask() {
 		Futures.cancel(scheduledTask, false);
 		scheduledTask = null;
+	}
+
+	/**
+	 * Requests interruption without releasing execution ownership. Called while holding the lock.
+	 */
+	private void interruptRunningTask() {
+		if (interruptOnCancel && null != runningThread) {
+			runningThread.interrupt();
+		}
 	}
 
 	/**
@@ -321,7 +348,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if running
 	 */
 	public boolean isRunning() {
-		return atomic(() -> running);
+		return atomic(() -> null != runningThread);
 	}
 
 	/**
@@ -342,14 +369,18 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	}
 
 	/**
-	 * Permanently disables admission and discards pending work. Admitted tasks retain ownership until they finish.
+	 * Permanently disables admission and discards pending work, optionally interrupting the running task.
 	 */
 	@Override
 	public void close() {
 		atomic(() -> {
+			if (State.CLOSED == state) {
+				return;
+			}
 			state = State.CLOSED;
 			nextTask = null;
 			cancelScheduledTask();
+			interruptRunningTask();
 		});
 	}
 }
