@@ -26,9 +26,9 @@ import java.util.function.Supplier;
  * An executor starts disabled. Closing is permanent. Disabling or closing does not release ownership of a running task:
  * ownership is released only when the task returns or throws.
  * <p>
- * An idle executor executes on the calling thread. The executor retains only the latest waiting task,
- * which executes when its delay has elapsed and the running task has completed. Disabling, closing or a task failure
- * discards pending work.
+ * An idle executor executes on the calling thread. The executor retains only the latest waiting task, which executes
+ * when its delay has elapsed and the running task has completed. Disabling, closing or a task failure discards pending
+ * work.
  *
  * @author Radu Sebastian LAZIN
  */
