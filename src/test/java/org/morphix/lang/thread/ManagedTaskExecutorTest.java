@@ -237,7 +237,7 @@ class ManagedTaskExecutorTest {
 	}
 
 	@Test
-	void shouldExecutePendingTaskAfterRunningTaskThrows() {
+	void shouldDiscardPendingTaskAfterRunningTaskThrows() {
 		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
 			Runnable pending = mock(Runnable.class);
 			IllegalStateException failure = new IllegalStateException(TEST_EXCEPTION_MESSAGE);
@@ -248,9 +248,10 @@ class ManagedTaskExecutorTest {
 				throw failure;
 			})), is(failure));
 
-			verify(pending).run();
+			verify(pending, never()).run();
 			assertThat(executor.isRunning(), is(false));
 			assertThat(executor.isPending(), is(false));
+			assertThat(executor.execute(Runnables.doNothing()), is(true));
 		}
 	}
 
