@@ -47,7 +47,7 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	void shouldBeDisabledByDefault() {
-		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
 			assertThat(executor.isDisabled(), is(true));
 			assertThat(executor.isRunning(), is(false));
 			assertThat(executor.isClosed(), is(false));
@@ -56,7 +56,7 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	void shouldEnableAndDisableIdempotently() {
-		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
 			assertThat(executor.enable(), is(true));
 			assertThat(executor.isEnabled(), is(true));
 			assertThat(executor.enable(), is(false));
@@ -68,7 +68,7 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	void shouldExecuteSynchronouslyOnCallingThread() {
-		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
 			Thread caller = Thread.currentThread();
 			executor.enable();
 
@@ -82,7 +82,7 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	void shouldRejectExecutionWhenDisabledOrClosed() {
-		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
 			Runnable task = mock(Runnable.class);
 
 			assertThat(executor.execute(task), is(false));
@@ -99,7 +99,7 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	void shouldReleaseExecutionWhenTaskThrows() {
-		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
 			executor.enable();
 
 			assertThrows(IllegalStateException.class, () -> executor.execute(() -> {
@@ -116,7 +116,7 @@ class ManagedTaskExecutorTest {
 		CountDownLatch started = new CountDownLatch(1);
 		CountDownLatch finish = new CountDownLatch(1);
 		Runnable next = mock(Runnable.class);
-		try (ManagedTaskExecutor executor = new ManagedTaskExecutor();
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build();
 				var workers = Executors.newVirtualThreadPerTaskExecutor()) {
 			executor.enable();
 			try {
@@ -153,7 +153,7 @@ class ManagedTaskExecutorTest {
 		Runnable replaced = mock(Runnable.class);
 		Runnable latest = mock(Runnable.class);
 
-		try (ManagedTaskExecutor executor = new ManagedTaskExecutor();
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build();
 				var workers = Executors.newVirtualThreadPerTaskExecutor()) {
 			executor.enable();
 			try {
@@ -184,7 +184,7 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	void shouldTransferOwnershipToPendingTaskOnCallingThread() {
-		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
 			Thread caller = Thread.currentThread();
 			Runnable pending = mock(Runnable.class);
 			executor.enable();
@@ -206,7 +206,7 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	void shouldDiscardPendingTaskOnDisableEvenIfReenabled() {
-		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
 			Runnable pending = mock(Runnable.class);
 			executor.enable();
 
@@ -225,7 +225,7 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	void shouldDiscardPendingTaskOnClose() {
-		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
 			Runnable pending = mock(Runnable.class);
 			executor.enable();
 
@@ -244,7 +244,7 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	void shouldDiscardPendingTaskAfterRunningTaskThrows() {
-		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
 			Runnable pending = mock(Runnable.class);
 			IllegalStateException failure = new IllegalStateException(TEST_EXCEPTION_MESSAGE);
 			executor.enable();
@@ -263,7 +263,7 @@ class ManagedTaskExecutorTest {
 
 	@Test
 	void shouldRetainRunningOwnershipWhenClosedFromTask() {
-		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
 			executor.enable();
 
 			assertThat(executor.execute(() -> {
@@ -280,7 +280,7 @@ class ManagedTaskExecutorTest {
 	@Timeout(10)
 	void shouldScheduleTaskForDelayedExecution() throws Exception {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler)) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).build()) {
 			CountDownLatch ran = new CountDownLatch(1);
 			executor.enable();
 
@@ -294,7 +294,7 @@ class ManagedTaskExecutorTest {
 	@Timeout(10)
 	void shouldReplaceScheduledTaskInSequentialMode() throws Exception {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler)) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).build()) {
 			Runnable replaced = mock(Runnable.class);
 			CountDownLatch ran = new CountDownLatch(1);
 			executor.enable();
@@ -318,7 +318,7 @@ class ManagedTaskExecutorTest {
 		when(scheduler.schedule(callbacks.capture(), anyLong(), any(TimeUnit.class)))
 				.thenAnswer(invocation -> callbacks.getAllValues().size() == 1 ? firstFuture : secondFuture);
 
-		try (ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler)) {
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).build()) {
 			Runnable first = mock(Runnable.class);
 			Runnable second = mock(Runnable.class);
 			executor.enable();
@@ -345,7 +345,7 @@ class ManagedTaskExecutorTest {
 	@Timeout(10)
 	void shouldRetainDelayedTaskUntilRunningTaskFinishes() throws Exception {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler)) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).build()) {
 			Runnable next = mock(Runnable.class);
 			executor.enable();
 
@@ -369,7 +369,7 @@ class ManagedTaskExecutorTest {
 	@Timeout(10)
 	void shouldCancelScheduledTaskWhenDisabled() {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler)) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).build()) {
 			scheduler.setRemoveOnCancelPolicy(true);
 			Runnable task = mock(Runnable.class);
 			executor.enable();
@@ -387,7 +387,7 @@ class ManagedTaskExecutorTest {
 	@Timeout(10)
 	void shouldReplaceDelayedTaskWithImmediateTask() {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler)) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).build()) {
 			Runnable replaced = mock(Runnable.class);
 			Runnable latest = mock(Runnable.class);
 			executor.enable();
@@ -405,7 +405,7 @@ class ManagedTaskExecutorTest {
 	@Timeout(10)
 	void shouldReplaceImmediatePendingTaskWithDelayedTask() {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler)) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).build()) {
 			Runnable replaced = mock(Runnable.class);
 			Runnable latest = mock(Runnable.class);
 			executor.enable();
@@ -425,7 +425,7 @@ class ManagedTaskExecutorTest {
 	@Test
 	void shouldCancelScheduledTasksOnCloseWithoutClosingScheduler() {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler)) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).build()) {
 			scheduler.setRemoveOnCancelPolicy(true);
 			executor.enable();
 			assertThat(executor.schedule(Runnables.doNothing(), Duration.ofDays(1)), is(true));
@@ -446,7 +446,7 @@ class ManagedTaskExecutorTest {
 		CountDownLatch interrupted = new CountDownLatch(1);
 		CountDownLatch finish = new CountDownLatch(1);
 
-		try (ManagedTaskExecutor executor = new ManagedTaskExecutor(null, true);
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().interruptOnCancel(true).build();
 				var workers = Executors.newVirtualThreadPerTaskExecutor()) {
 			executor.enable();
 			try {
@@ -483,7 +483,7 @@ class ManagedTaskExecutorTest {
 		CountDownLatch finish = new CountDownLatch(1);
 
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler, true)) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).interruptOnCancel(true).build()) {
 			executor.enable();
 			try {
 				assertThat(executor.schedule(() -> {
