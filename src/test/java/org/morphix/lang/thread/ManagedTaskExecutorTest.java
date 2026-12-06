@@ -19,7 +19,9 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
+import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -301,6 +303,120 @@ class ManagedTaskExecutorTest {
 			}), is(true));
 			assertThat(executor.isRunning(), is(false));
 			assertThat(executor.isClosed(), is(true));
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	void shouldScheduleTaskForDelayedExecution() throws Exception {
+		try (var scheduler = new ScheduledThreadPoolExecutor(1);
+				ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler)) {
+			CountDownLatch ran = new CountDownLatch(1);
+			executor.enable();
+
+			assertThat(executor.schedule(ran::countDown, Duration.ofMillis(20)), is(true));
+			assertThat(ran.await(5, TimeUnit.SECONDS), is(true));
+			assertThat(executor.isNotScheduled(), is(true));
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	void shouldReplaceScheduledTaskInSequentialMode() throws Exception {
+		try (var scheduler = new ScheduledThreadPoolExecutor(1);
+				ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler)) {
+			Runnable replaced = mock(Runnable.class);
+			CountDownLatch ran = new CountDownLatch(1);
+			executor.enable();
+
+			assertThat(executor.schedule(replaced, Duration.ofDays(1)), is(true));
+			assertThat(executor.isScheduled(), is(true));
+			assertThat(executor.schedule(ran::countDown, Duration.ZERO), is(true));
+			assertThat(ran.await(5, TimeUnit.SECONDS), is(true));
+			verify(replaced, never()).run();
+			assertThat(executor.isNotScheduled(), is(true));
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	void shouldRetainDelayedTaskUntilRunningTaskFinishes() throws Exception {
+		try (var scheduler = new ScheduledThreadPoolExecutor(1);
+				ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler)) {
+			Runnable next = mock(Runnable.class);
+			executor.enable();
+
+			executor.execute(() -> {
+				assertThat(executor.schedule(next, Duration.ZERO), is(true));
+				try {
+					scheduler.submit(Runnables.doNothing()).get(5, TimeUnit.SECONDS);
+				} catch (Exception e) {
+					throw new AssertionError(e);
+				}
+				assertThat(executor.isPending(), is(true));
+				verify(next, never()).run();
+			});
+
+			verify(next).run();
+			assertThat(executor.isRunning(), is(false));
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	void shouldCancelScheduledTaskWhenDisabled() {
+		try (var scheduler = new ScheduledThreadPoolExecutor(1);
+				ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler)) {
+			scheduler.setRemoveOnCancelPolicy(true);
+			Runnable task = mock(Runnable.class);
+			executor.enable();
+
+			assertThat(executor.schedule(task, Duration.ofDays(1)), is(true));
+			assertThat(executor.disable(), is(true));
+			assertThat(executor.isNotScheduled(), is(true));
+			assertThat(scheduler.getQueue().isEmpty(), is(true));
+			assertThat(executor.enable(), is(true));
+			verify(task, never()).run();
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	void shouldScheduleConcurrentTasksIndependently() throws Exception {
+		try (var scheduler = new ScheduledThreadPoolExecutor(2);
+				ManagedTaskExecutor executor = new ManagedTaskExecutor(ExecutionPolicy.CONCURRENT, scheduler)) {
+			CountDownLatch started = new CountDownLatch(2);
+			CountDownLatch finish = new CountDownLatch(1);
+			executor.enable();
+			Runnable task = () -> {
+				started.countDown();
+				await(finish);
+			};
+			try {
+				assertThat(executor.schedule(task, Duration.ZERO), is(true));
+				assertThat(executor.schedule(task, Duration.ZERO), is(true));
+				assertThat(started.await(5, TimeUnit.SECONDS), is(true));
+				assertThat(executor.isNotScheduled(), is(true));
+			} finally {
+				finish.countDown();
+			}
+		}
+	}
+
+	@Test
+	void shouldCancelScheduledTasksOnCloseWithoutClosingScheduler() {
+		try (var scheduler = new ScheduledThreadPoolExecutor(1);
+				ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler)) {
+			scheduler.setRemoveOnCancelPolicy(true);
+			executor.enable();
+			assertThat(executor.schedule(Runnables.doNothing(), Duration.ofDays(1)), is(true));
+
+			executor.close();
+
+			assertThat(executor.isNotScheduled(), is(true));
+			assertThat(scheduler.getQueue().isEmpty(), is(true));
+			assertThat(scheduler.isShutdown(), is(false));
+			assertThat(executor.schedule(Runnables.doNothing(), Duration.ZERO), is(false));
 		}
 	}
 
