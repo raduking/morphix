@@ -1,0 +1,175 @@
+/*
+ * Copyright 2026 the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+ * an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations under the License.
+ */
+package org.morphix.lang.thread;
+
+import static org.hamcrest.CoreMatchers.is;
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.morphix.lang.thread.ManagedTaskExecutor.ExecutionPolicy;
+
+class ManagedTaskExecutorTest {
+
+	@Test
+	void shouldBeDisabledAndSequentialByDefault() {
+		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+			assertThat(executor.isDisabled(), is(true));
+			assertThat(executor.isRunning(), is(false));
+			assertThat(executor.isClosed(), is(false));
+			assertThat(executor.getExecutionPolicy(), is(ExecutionPolicy.SEQUENTIAL));
+		}
+	}
+
+	@Test
+	void shouldEnableAndDisableIdempotently() {
+		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+			assertThat(executor.enable(), is(true));
+			assertThat(executor.isEnabled(), is(true));
+			assertThat(executor.enable(), is(false));
+			assertThat(executor.disable(), is(true));
+			assertThat(executor.isDisabled(), is(true));
+			assertThat(executor.disable(), is(false));
+		}
+	}
+
+	@Test
+	void shouldExecuteSynchronouslyOnCallingThread() {
+		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+			Thread caller = Thread.currentThread();
+			executor.enable();
+			assertThat(executor.execute(() -> {
+				assertThat(Thread.currentThread(), is(caller));
+				assertThat(executor.isRunning(), is(true));
+			}), is(true));
+			assertThat(executor.isRunning(), is(false));
+		}
+	}
+
+	@Test
+	void shouldRejectExecutionWhenDisabledOrClosed() {
+		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+			Runnable task = mock(Runnable.class);
+			assertThat(executor.execute(task), is(false));
+			executor.close();
+			assertThat(executor.execute(task), is(false));
+			verify(task, never()).run();
+			assertThat(executor.isClosed(), is(true));
+			assertThat(executor.disable(), is(false));
+			assertThrows(IllegalStateException.class, executor::enable);
+		}
+	}
+
+	@Test
+	void shouldReleaseExecutionWhenTaskThrows() {
+		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+			executor.enable();
+			assertThrows(IllegalStateException.class, () -> executor.execute(() -> {
+				throw new IllegalStateException("test");
+			}));
+			assertThat(executor.isRunning(), is(false));
+			assertThat(executor.execute(() -> { }), is(true));
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	void shouldRetainSequentialOwnershipAcrossDisableAndEnable() throws Exception {
+		CountDownLatch started = new CountDownLatch(1);
+		CountDownLatch finish = new CountDownLatch(1);
+		Runnable next = mock(Runnable.class);
+		try (ManagedTaskExecutor executor = new ManagedTaskExecutor();
+				var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+			executor.enable();
+			try {
+				Future<Boolean> first = workers.submit(() -> executor.execute(() -> {
+					started.countDown();
+					await(finish);
+				}));
+				assertThat(started.await(5, TimeUnit.SECONDS), is(true));
+				assertThat(executor.disable(), is(true));
+				assertThat(executor.isRunning(), is(true));
+				assertThat(executor.enable(), is(true));
+				assertThat(executor.execute(next), is(false));
+				verify(next, never()).run();
+
+				finish.countDown();
+				assertThat(first.get(5, TimeUnit.SECONDS), is(true));
+				assertThat(executor.isRunning(), is(false));
+				assertThat(executor.execute(next), is(true));
+				verify(next).run();
+			} finally {
+				finish.countDown();
+			}
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	void shouldAllowConcurrentExecutions() throws Exception {
+		CountDownLatch started = new CountDownLatch(2);
+		CountDownLatch finish = new CountDownLatch(1);
+		try (ManagedTaskExecutor executor = new ManagedTaskExecutor(ExecutionPolicy.CONCURRENT);
+				var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+			executor.enable();
+			try {
+				Runnable task = () -> {
+					started.countDown();
+					await(finish);
+				};
+				Future<Boolean> first = workers.submit(() -> executor.execute(task));
+				Future<Boolean> second = workers.submit(() -> executor.execute(task));
+				assertThat(started.await(5, TimeUnit.SECONDS), is(true));
+				assertThat(executor.isRunning(), is(true));
+				finish.countDown();
+				assertThat(first.get(5, TimeUnit.SECONDS), is(true));
+				assertThat(second.get(5, TimeUnit.SECONDS), is(true));
+				assertThat(executor.isRunning(), is(false));
+			} finally {
+				finish.countDown();
+			}
+		}
+	}
+
+	@Test
+	void shouldRetainRunningOwnershipWhenClosedFromTask() {
+		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+			executor.enable();
+			assertThat(executor.execute(() -> {
+				executor.close();
+				assertThat(executor.isClosed(), is(true));
+				assertThat(executor.isRunning(), is(true));
+			}), is(true));
+			assertThat(executor.isRunning(), is(false));
+			assertThat(executor.isClosed(), is(true));
+		}
+	}
+
+	private static void await(final CountDownLatch latch) {
+		try {
+			assertThat(latch.await(5, TimeUnit.SECONDS), is(true));
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new AssertionError(e);
+		}
+	}
+}
