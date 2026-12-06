@@ -438,6 +438,76 @@ class ManagedTaskExecutorTest {
 		}
 	}
 
+	@Test
+	@Timeout(10)
+	void shouldInterruptRunningTaskOnDisableWhenConfigured() throws Exception {
+		CountDownLatch started = new CountDownLatch(1);
+		CountDownLatch interrupted = new CountDownLatch(1);
+		CountDownLatch finish = new CountDownLatch(1);
+
+		try (ManagedTaskExecutor executor = new ManagedTaskExecutor(null, true);
+				var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+			executor.enable();
+			try {
+				Future<Boolean> execution = workers.submit(() -> executor.execute(() -> {
+					started.countDown();
+					try {
+						finish.await();
+					} catch (InterruptedException e) {
+						interrupted.countDown();
+						await(finish);
+						Thread.currentThread().interrupt();
+					}
+				}));
+
+				assertThat(started.await(5, TimeUnit.SECONDS), is(true));
+				assertThat(executor.disable(), is(true));
+				assertThat(interrupted.await(5, TimeUnit.SECONDS), is(true));
+				assertThat(executor.isRunning(), is(true));
+
+				finish.countDown();
+				assertThat(execution.get(5, TimeUnit.SECONDS), is(true));
+				assertThat(executor.isRunning(), is(false));
+			} finally {
+				finish.countDown();
+			}
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	void shouldInterruptScheduledExecutionOnCloseWhenConfigured() throws Exception {
+		CountDownLatch started = new CountDownLatch(1);
+		CountDownLatch interrupted = new CountDownLatch(1);
+		CountDownLatch finish = new CountDownLatch(1);
+
+		try (var scheduler = new ScheduledThreadPoolExecutor(1);
+				ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler, true)) {
+			executor.enable();
+			try {
+				assertThat(executor.schedule(() -> {
+					started.countDown();
+					try {
+						finish.await();
+					} catch (InterruptedException e) {
+						interrupted.countDown();
+						Thread.currentThread().interrupt();
+					}
+				}, Duration.ZERO), is(true));
+
+				assertThat(started.await(5, TimeUnit.SECONDS), is(true));
+				executor.close();
+				assertThat(interrupted.await(5, TimeUnit.SECONDS), is(true));
+				scheduler.submit(Runnables.doNothing()).get(5, TimeUnit.SECONDS);
+
+				assertThat(executor.isClosed(), is(true));
+				assertThat(executor.isRunning(), is(false));
+			} finally {
+				finish.countDown();
+			}
+		}
+	}
+
 	private static void await(final CountDownLatch latch) {
 		try {
 			assertThat(latch.await(5, TimeUnit.SECONDS), is(true));
