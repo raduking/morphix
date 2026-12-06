@@ -32,12 +32,12 @@ Lifecycle and execution ownership are represented by mutable fields guarded by a
 private final ReentrantLock lock = new ReentrantLock();
 private State state = State.DISABLED;
 private int running;
-private Runnable pendingTask;
+private Runnable nextTask;
 ```
 
-All reads and writes of these fields acquire the same lock. Checking lifecycle and execution policy and incrementing the running count therefore form one atomic admission operation. Completion transfers ownership to a pending task or decrements the count in finally, regardless of lifecycle or task failure.
+All reads and writes of these fields acquire the same lock. Checking lifecycle and execution policy and incrementing the running count therefore form one atomic admission operation. Successful completion transfers ownership to the next task if present; otherwise, the running count is decremented in finally. Failure clears the next task and releases ownership.
 
-The lock is released before invoking user code. Consequently, lifecycle operations and concurrent task admission do not wait for a running task to finish. State transitions require no replacement status objects or explicit compare-and-set retry loops. The pending task reference is guarded by the same lock, allowing replacement and ownership transfer to be coordinated atomically.
+The lock is released before invoking user code. Consequently, lifecycle operations and concurrent task admission do not wait for a running task to finish. State transitions require no replacement status objects or explicit compare-and-set retry loops. The next task reference is guarded by the same lock, allowing replacement and ownership transfer to be coordinated atomically.
 
 The lock is non-fair (the standard ReentrantLock default); no admission ordering guarantee is provided.
 
@@ -75,7 +75,7 @@ sequenceDiagram
 
 The handover is atomic: the running count stays at one while taking a pending task, so another caller cannot claim ownership in between. Pending tasks run on the original executing thread using an iterative loop rather than recursion. Disable and close clear the pending slot but never release admitted execution ownership. A task already claimed for execution may enter its body after disable or close.
 
-If a task throws, the executing thread drains remaining pending work before propagating the first failure, attaching later distinct failures as suppressed exceptions. The caller that submitted a pending task has already returned and does not receive its failure directly. Continuous pending submissions can extend the original execute call. This is the intermediate synchronous contract; delayed scheduling and a dedicated asynchronous failure policy remain future work.
+If a task throws, the next task is discarded, execution ownership is released, and the exception propagates normally to the executing caller. The caller that submitted a pending task has already returned and does not receive its failure directly. Continuous pending submissions can extend the original execute call. This is the intermediate synchronous contract; delayed scheduling and a dedicated asynchronous failure policy remain future work.
 
 ## Next steps
 
@@ -87,4 +87,4 @@ Replacement will never implicitly cancel a running task. For delayed tasks, the 
 
 ## Verification
 
-Tests cover lifecycle, synchronous caller-thread execution, sequential ownership across disable/enable, concurrent admission, exceptions, closing during execution, pending replacement, ownership handover, discarding pending work and continuation after failure. Tests have not been run in the current environment.
+Tests cover lifecycle, synchronous caller-thread execution, sequential ownership across disable/enable, concurrent admission, exceptions, closing during execution, pending replacement, ownership handover, discarding pending work and releasing ownership after failure. Tests have not been run in the current environment.
