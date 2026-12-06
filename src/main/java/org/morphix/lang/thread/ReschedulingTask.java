@@ -345,7 +345,12 @@ public class ReschedulingTask implements AutoCloseable {
 	private void execute() {
 		State previous = state.compareAndExchange(State.ENABLED, State.ENABLED_RUNNING);
 		if (State.ENABLED != previous) {
-			logger.debug("[{}] Scheduler is disabled, skipping execution.", name);
+			switch (previous) {
+				case ENABLED_RUNNING -> logger.debug("[{}] Task is already running, skipping execution.", name);
+				case DISABLED_RUNNING -> logger.debug("[{}] Scheduler is disabled and task is still running, skipping execution.", name);
+				case CLOSED -> logger.debug("[{}] Scheduler is closed, skipping execution.", name);
+				default -> logger.debug("[{}] Scheduler is disabled, skipping execution.", name);
+			}
 			return;
 		}
 		ScheduledFuture<?> tracked = scheduledTask.get();
