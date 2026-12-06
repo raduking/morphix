@@ -25,8 +25,8 @@ import org.morphix.reflection.Constructors;
  * ownership is released only when the task returns or throws.
  * <p>
  * An idle executor executes on the calling thread. A busy sequential executor retains only the latest pending task,
- * which executes on the running task's thread after successful completion. Disabling, closing or a task failure discards
- * pending work.
+ * which executes on the running task's thread after successful completion. Disabling, closing or a task failure
+ * discards pending work.
  *
  * @author Radu Sebastian LAZIN
  */
@@ -165,8 +165,8 @@ public class ManagedTaskExecutor implements AutoCloseable {
 
 	/**
 	 * Executes a task on the calling thread, or retains it as the latest pending task if sequential execution is busy.
-	 * Pending tasks execute on the thread that owns the running execution. If a task throws, pending work is discarded
-	 * and the exception propagates normally.
+	 * Pending tasks execute on the thread that owns the running execution. If a task throws, pending work is discarded and
+	 * the exception propagates normally.
 	 *
 	 * @param task the task to execute
 	 * @return true if accepted (running or pending), false if disabled or closed
@@ -200,8 +200,8 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	}
 
 	/**
-	 * Transfers ownership to the pending task after successful completion, or releases ownership.
-	 * Pending work is discarded if the running task fails.
+	 * Transfers ownership to the pending task after successful completion, or releases ownership. Pending work is discarded
+	 * if the running task fails.
 	 *
 	 * @param completed whether the task completed normally
 	 * @return the next task, or null if execution is finished
