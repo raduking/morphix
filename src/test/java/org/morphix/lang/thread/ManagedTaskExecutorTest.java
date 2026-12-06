@@ -15,19 +15,25 @@ package org.morphix.lang.thread;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.mockito.ArgumentCaptor;
 import org.morphix.lang.function.Runnables;
 
 /**
@@ -299,6 +305,38 @@ class ManagedTaskExecutorTest {
 			assertThat(ran.await(5, TimeUnit.SECONDS), is(true));
 			verify(replaced, never()).run();
 			assertThat(executor.isNotScheduled(), is(true));
+		}
+	}
+
+	@Test
+	void shouldIgnoreObsoleteScheduledCallback() {
+		ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+		ScheduledFuture<?> firstFuture = mock(ScheduledFuture.class);
+		ScheduledFuture<?> secondFuture = mock(ScheduledFuture.class);
+		ArgumentCaptor<Runnable> callbacks = ArgumentCaptor.forClass(Runnable.class);
+		when(scheduler.schedule(callbacks.capture(), anyLong(), any(TimeUnit.class)))
+				.thenAnswer(invocation -> callbacks.getAllValues().size() == 1 ? firstFuture : secondFuture);
+
+		try (ManagedTaskExecutor executor = new ManagedTaskExecutor(scheduler)) {
+			Runnable first = mock(Runnable.class);
+			Runnable second = mock(Runnable.class);
+			executor.enable();
+
+			assertThat(executor.schedule(first, Duration.ZERO), is(true));
+			assertThat(executor.schedule(second, Duration.ofDays(1)), is(true));
+			verify(firstFuture).cancel(false);
+
+			callbacks.getAllValues().get(0).run();
+
+			verify(first, never()).run();
+			verify(second, never()).run();
+			assertThat(executor.isScheduled(), is(true));
+
+			callbacks.getAllValues().get(1).run();
+
+			verify(second).run();
+			assertThat(executor.isNotScheduled(), is(true));
+			assertThat(executor.isRunning(), is(false));
 		}
 	}
 
