@@ -24,7 +24,21 @@ stateDiagram-v2
     ENABLED --> CLOSED: close
 ```
 
-Lifecycle and the number of admitted executions form one immutable Status, held in an atomic reference. Admission increments the count only when enabled and when the execution policy permits it. Completion decrements the count in finally, regardless of lifecycle or task failure.
+### State synchronization
+
+Lifecycle and execution ownership are represented by mutable fields guarded by a single ReentrantLock:
+
+```java
+private final ReentrantLock lock = new ReentrantLock();
+private State state = State.DISABLED;
+private int running;
+```
+
+All reads and writes of these fields acquire the same lock. Checking lifecycle and execution policy and incrementing the running count therefore form one atomic admission operation. Completion decrements the count in finally, regardless of lifecycle or task failure.
+
+The lock is released before invoking user code. Consequently, lifecycle operations and concurrent task admission do not wait for a running task to finish. State transitions require no replacement status objects or explicit compare-and-set retry loops. A future pending task reference can be guarded by the same lock, allowing pending replacement and ownership transfer to be coordinated atomically.
+
+The lock is non-fair (the standard ReentrantLock default); no admission ordering guarantee is provided.
 
 Disabling or closing does not release the ownership of a running task. Closing is terminal; enabling a closed executor throws IllegalStateException. No threads or scheduler resources are owned yet. A task admitted just before disable or close can still enter its body afterward.
 
