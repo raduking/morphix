@@ -260,7 +260,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 */
 	@Override
 	public void close() {
-		Synchronized.with(lock, () -> {
+		atomic(() -> {
 			state = State.CLOSED;
 		});
 	}
