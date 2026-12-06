@@ -84,7 +84,25 @@ public class ReschedulingTask implements AutoCloseable {
 		/**
 		 * The task is permanently inactive and cannot be enabled again.
 		 */
-		CLOSED
+		CLOSED;
+
+		/**
+		 * Returns whether this state allows execution or rescheduling.
+		 *
+		 * @return true if enabled, false otherwise
+		 */
+		boolean isEnabled() {
+			return ENABLED == this || ENABLED_RUNNING == this;
+		}
+
+		/**
+		 * Returns whether this state is disabled or closed.
+		 *
+		 * @return true if not enabled, false otherwise
+		 */
+		boolean isDisabled() {
+			return !isEnabled();
+		}
 	}
 
 	/**
@@ -405,7 +423,7 @@ public class ReschedulingTask implements AutoCloseable {
 		if (State.CLOSED == previous) {
 			throw new IllegalStateException("Cannot enable a closed rescheduling task");
 		}
-		if (State.ENABLED == previous || State.ENABLED_RUNNING == previous) {
+		if (previous.isEnabled()) {
 			return false;
 		}
 		logger.debug("[{}] Enabling rescheduling task.", name);
@@ -426,7 +444,7 @@ public class ReschedulingTask implements AutoCloseable {
 			case ENABLED_RUNNING -> State.DISABLED_RUNNING;
 			default -> current;
 		});
-		if (State.ENABLED != previous && State.ENABLED_RUNNING != previous) {
+		if (previous.isDisabled()) {
 			return false;
 		}
 		logger.debug("[{}] Disabling rescheduling task.", name);
@@ -454,8 +472,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if enabled, false if disabled
 	 */
 	public boolean isEnabled() {
-		State current = state.get();
-		return State.ENABLED == current || State.ENABLED_RUNNING == current;
+		return state.get().isEnabled();
 	}
 
 	/**
