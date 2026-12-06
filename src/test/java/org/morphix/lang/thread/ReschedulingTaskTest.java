@@ -1647,6 +1647,7 @@ class ReschedulingTaskTest {
 
 		@Test
 		@Timeout(10)
+		@SuppressWarnings("resource")
 		void shouldNotStartAnotherExecutionWhenReenabledWhileRunning() throws Exception {
 			CountDownLatch started = new CountDownLatch(1);
 			CountDownLatch finish = new CountDownLatch(1);
