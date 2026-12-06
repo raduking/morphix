@@ -452,6 +452,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 		});
 		cancel(previous);
 	}
+
 	/**
 	 * Builder for {@link ManagedTaskExecutor}.
 	 *
