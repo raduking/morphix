@@ -123,18 +123,134 @@ class ManagedTaskExecutorTest {
 				assertThat(executor.disable(), is(true));
 				assertThat(executor.isRunning(), is(true));
 				assertThat(executor.enable(), is(true));
-				assertThat(executor.execute(next), is(false));
+				assertThat(executor.execute(next), is(true));
+				assertThat(executor.isPending(), is(true));
 				verify(next, never()).run();
 
 				finish.countDown();
 
 				assertThat(first.get(5, TimeUnit.SECONDS), is(true));
 				assertThat(executor.isRunning(), is(false));
-				assertThat(executor.execute(next), is(true));
+				assertThat(executor.isPending(), is(false));
 				verify(next).run();
 			} finally {
 				finish.countDown();
 			}
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	void shouldReplacePendingTaskWithoutInterruptingRunningTask() throws Exception {
+		CountDownLatch started = new CountDownLatch(1);
+		CountDownLatch finish = new CountDownLatch(1);
+		Runnable replaced = mock(Runnable.class);
+		Runnable latest = mock(Runnable.class);
+
+		try (ManagedTaskExecutor executor = new ManagedTaskExecutor();
+				var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+			executor.enable();
+			try {
+				Future<Boolean> first = workers.submit(() -> executor.execute(() -> {
+					started.countDown();
+					await(finish);
+				}));
+				assertThat(started.await(5, TimeUnit.SECONDS), is(true));
+
+				assertThat(executor.execute(replaced), is(true));
+				assertThat(executor.execute(latest), is(true));
+				assertThat(executor.isPending(), is(true));
+				verify(replaced, never()).run();
+				verify(latest, never()).run();
+
+				finish.countDown();
+				assertThat(first.get(5, TimeUnit.SECONDS), is(true));
+
+				verify(replaced, never()).run();
+				verify(latest).run();
+				assertThat(executor.isPending(), is(false));
+				assertThat(executor.isRunning(), is(false));
+			} finally {
+				finish.countDown();
+			}
+		}
+	}
+
+	@Test
+	void shouldTransferOwnershipToPendingTaskOnCallingThread() {
+		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+			Thread caller = Thread.currentThread();
+			Runnable pending = mock(Runnable.class);
+			executor.enable();
+
+			assertThat(executor.execute(() -> {
+				assertThat(executor.execute(() -> {
+					assertThat(Thread.currentThread(), is(caller));
+					assertThat(executor.isRunning(), is(true));
+					assertThat(executor.isPending(), is(false));
+					pending.run();
+				}), is(true));
+				verify(pending, never()).run();
+			}), is(true));
+
+			verify(pending).run();
+			assertThat(executor.isRunning(), is(false));
+		}
+	}
+
+	@Test
+	void shouldDiscardPendingTaskOnDisableEvenIfReenabled() {
+		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+			Runnable pending = mock(Runnable.class);
+			executor.enable();
+
+			executor.execute(() -> {
+				assertThat(executor.execute(pending), is(true));
+				assertThat(executor.disable(), is(true));
+				assertThat(executor.isPending(), is(false));
+				assertThat(executor.isRunning(), is(true));
+				assertThat(executor.enable(), is(true));
+			});
+
+			verify(pending, never()).run();
+			assertThat(executor.isRunning(), is(false));
+		}
+	}
+
+	@Test
+	void shouldDiscardPendingTaskOnClose() {
+		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+			Runnable pending = mock(Runnable.class);
+			executor.enable();
+
+			executor.execute(() -> {
+				assertThat(executor.execute(pending), is(true));
+				executor.close();
+				assertThat(executor.isPending(), is(false));
+				assertThat(executor.isRunning(), is(true));
+			});
+
+			verify(pending, never()).run();
+			assertThat(executor.isClosed(), is(true));
+			assertThat(executor.isRunning(), is(false));
+		}
+	}
+
+	@Test
+	void shouldExecutePendingTaskAfterRunningTaskThrows() {
+		try (ManagedTaskExecutor executor = new ManagedTaskExecutor()) {
+			Runnable pending = mock(Runnable.class);
+			IllegalStateException failure = new IllegalStateException(TEST_EXCEPTION_MESSAGE);
+			executor.enable();
+
+			assertThat(assertThrows(IllegalStateException.class, () -> executor.execute(() -> {
+				assertThat(executor.execute(pending), is(true));
+				throw failure;
+			})), is(failure));
+
+			verify(pending).run();
+			assertThat(executor.isRunning(), is(false));
+			assertThat(executor.isPending(), is(false));
 		}
 	}
 
@@ -159,6 +275,7 @@ class ManagedTaskExecutorTest {
 
 				assertThat(started.await(5, TimeUnit.SECONDS), is(true));
 				assertThat(executor.isRunning(), is(true));
+				assertThat(executor.isPending(), is(false));
 				finish.countDown();
 
 				assertThat(first.get(5, TimeUnit.SECONDS), is(true));
