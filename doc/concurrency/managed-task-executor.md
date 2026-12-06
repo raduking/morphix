@@ -2,16 +2,27 @@
 
 ## Purpose
 
-Manage task lifecycle and execution ownership independently of task-specific scheduling policy. ReschedulingTask will eventually delegate execution management to this component.
+Manage task lifecycle, sequential execution, scheduling, cancellation and scheduler ownership independently of task-specific scheduling policy. ReschedulingTask migration is a separate step.
 
-## Execution policies
+## Configuration
 
-| Policy | Running tasks | Pending policy |
-| --- | --- | --- |
-| SEQUENTIAL (default) | At most one | Replace the previous pending task |
-| CONCURRENT | Unrestricted by policy | Independent submissions |
+```java
+ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+        .scheduler(ScopedResource.unmanaged(scheduler))
+        .taskCancelRetry(Retry.of(WaitCounter.of(3, Duration.ofMillis(100))))
+        .interruptOnCancel(false)
+        .build();
+```
 
-An idle executor executes on the calling thread. A busy sequential executor accepts the submission into a single pending slot, replacing any previous pending task. Concurrent execution admits each task independently. Disabled or closed executors reject submissions. A true return from execute means accepted, not necessarily completed or guaranteed to run; pending tasks may subsequently be replaced or discarded.
+All options are optional:
+
+| Option | Default |
+| --- | --- |
+| scheduler | None (synchronous execution only) |
+| taskCancelRetry | Retry.noRetry() |
+| interruptOnCancel | false |
+
+Supply a managed scoped scheduler to transfer responsibility for shutdown, or an unmanaged scoped scheduler to retain external ownership.
 
 ## Lifecycle
 
@@ -24,41 +35,11 @@ stateDiagram-v2
     ENABLED --> CLOSED: close
 ```
 
-### State synchronization
+The executor starts disabled. Closing is terminal. Enabling a closed executor throws IllegalStateException. Submissions while disabled or closed return false. A true return means accepted, not guaranteed to execute: a waiting task may subsequently be replaced or discarded.
 
-Lifecycle and execution ownership are represented by mutable fields guarded by a single ReentrantLock:
+## Sequential execution
 
-```java
-private final ReentrantLock lock = new ReentrantLock();
-private State state = State.DISABLED;
-private int running;
-private Runnable nextTask;
-```
-
-All reads and writes of these fields acquire the same lock. Checking lifecycle and execution policy and incrementing the running count therefore form one atomic admission operation. Successful completion transfers ownership to the next task if present; otherwise, the running count is decremented in finally. Failure clears the next task and releases ownership.
-
-The lock is released before invoking user code. Consequently, lifecycle operations and concurrent task admission do not wait for a running task to finish. State transitions require no replacement status objects or explicit compare-and-set retry loops. The next task reference is guarded by the same lock, allowing replacement and ownership transfer to be coordinated atomically.
-
-The lock is non-fair (the standard ReentrantLock default); no admission ordering guarantee is provided.
-
-Disabling or closing does not release the ownership of a running task. Closing is terminal; enabling a closed executor throws IllegalStateException. No threads or scheduler resources are owned yet. A task admitted just before disable or close can still enter its body afterward.
-
-```mermaid
-sequenceDiagram
-    participant A as Task A
-    participant E as ManagedTaskExecutor
-    participant B as Lifecycle caller
-    A->>E: execute: running = 1
-    B->>E: disable
-    B->>E: enable
-    B->>E: execute B (sequential)
-    E-->>B: true (pending)
-    A->>E: finish: claim B, running remains 1
-    A->>A: run B outside lock
-    A->>E: finish: running = 0
-```
-
-## Pending replacement
+At most one task owns execution at any time. An idle executor executes an immediate submission on the calling thread. A busy executor retains only the latest waiting task. Immediate and delayed submissions share the same next-task slot.
 
 ```mermaid
 sequenceDiagram
@@ -66,25 +47,61 @@ sequenceDiagram
     participant E as ManagedTaskExecutor
     participant B as Submitting thread
     A->>E: execute A: claim ownership
-    B->>E: execute B: retain pending B
+    B->>E: execute B: retain next task
     B->>E: execute C: replace B with C
-    A->>E: finish A: take C, retain ownership
+    A->>E: finish A: claim C
     A->>A: run C outside lock
     A->>E: finish C: release ownership
 ```
 
-The handover is atomic: the running count stays at one while taking a pending task, so another caller cannot claim ownership in between. Pending tasks run on the original executing thread using an iterative loop rather than recursion. Disable and close clear the pending slot but never release admitted execution ownership. A task already claimed for execution may enter its body after disable or close.
+Pending tasks run on the thread that owns execution, using an iterative loop rather than recursion. On normal completion, ownership transfers atomically to the next eligible task. On failure, waiting work is discarded and ownership is released. Exceptions propagate to the executing caller or are captured by the scheduler's future; a caller that submitted pending work has already returned.
 
-If a task throws, the next task is discarded, execution ownership is released, and the exception propagates normally to the executing caller. The caller that submitted a pending task has already returned and does not receive its failure directly. Continuous pending submissions can extend the original execute call. This is the intermediate synchronous contract; delayed scheduling and a dedicated asynchronous failure policy remain future work.
+## Delayed execution
 
-## Next steps
+The delay is measured from submission. When the scheduler callback fires, the task becomes eligible. If another task owns execution, the eligible task waits until that execution completes. Replacing a delayed task invalidates its old callback, even when cancellation fails.
 
-1. Introduce delayed execution and independent concurrent submissions.
-2. Manage scheduler resources, cancellation and configurable interruption.
-3. Migrate ReschedulingTask after the independent contract is verified.
+```mermaid
+sequenceDiagram
+    participant B as Submitting thread
+    participant E as ManagedTaskExecutor
+    participant S as Scheduler
+    B->>E: schedule A (version 1)
+    B->>E: schedule B (version 2)
+    S->>E: callback version 1
+    E-->>S: ignore obsolete callback
+    S->>E: callback version 2
+    E->>E: make B eligible
+```
 
-Replacement will never implicitly cancel a running task. For delayed tasks, the requested delay is measured from submission; if it expires while the sequential executor is busy, the pending task is eligible after the running task finishes.
+## State synchronization
+
+```java
+private final ReentrantLock lock = new ReentrantLock();
+private State state = State.DISABLED;
+private Thread runningThread;
+private Runnable nextTask;
+private ScheduledFuture<?> scheduledTask;
+private long scheduleVersion;
+```
+
+The lock guards all mutable state. A non-null runningThread identifies the execution owner and is also used to request interruption. A non-null scheduledTask indicates that the next task's scheduler callback has not yet been processed. The scheduleVersion distinguishes obsolete callbacks from the current submission.
+
+User task bodies and cancellation retries run outside the lock. The lock is non-fair; admission order is not guaranteed. A task already claimed for execution may enter its body after disable or close.
+
+## Cancellation and interruption
+
+Disable and close discard waiting work, detach the scheduled future atomically and cancel that future outside the lock. Cancellation uses the configured Retry policy and stops when the future is done or cancellation succeeds. Obsolete callbacks cannot admit replacement work.
+
+Running tasks are never interrupted by replacement submissions. Disable and close request interruption only when interruptOnCancel is enabled. Interruption is cooperative and does not release execution ownership. The executor does not clear the thread's interrupted status.
+
+## Scheduler ownership and shutdown
+
+Closing an executor shuts down a managed scheduler; an unmanaged scheduler is never shut down by this component. Successful cancellation uses shutdown(); failed cancellation during close uses shutdownNow() to prevent delayed callbacks from keeping the scheduler alive. Forced shutdown may interrupt scheduler workers regardless of interruptOnCancel.
+
+Shutdown does not wait for termination, allowing a scheduled task to close its own executor without waiting for itself. Cancellation failures from earlier replacements or disables are not retained; the forced shutdown decision is based on the future detached during close.
 
 ## Verification
 
-Tests cover lifecycle, synchronous caller-thread execution, sequential ownership across disable/enable, concurrent admission, exceptions, closing during execution, pending replacement, ownership handover, discarding pending work and releasing ownership after failure. Tests have not been run in the current environment.
+Tests cover lifecycle, sequential ownership, immediate and delayed replacement, obsolete callbacks, exceptions, interruption, cancellation retries, managed and unmanaged scheduler shutdown, and self-close.
+
+The next step is migration of ReschedulingTask; it is intentionally outside this change.
