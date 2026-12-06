@@ -25,7 +25,8 @@ import org.morphix.reflection.Constructors;
  * ownership is released only when the task returns or throws.
  * <p>
  * An idle executor executes on the calling thread. A busy sequential executor retains only the latest pending task,
- * which executes on the running task's thread after completion. Disabling or closing discards pending work.
+ * which executes on the running task's thread after successful completion. Disabling, closing or a task failure discards
+ * pending work.
  *
  * @author Radu Sebastian LAZIN
  */
@@ -66,15 +67,6 @@ public class ManagedTaskExecutor implements AutoCloseable {
 		 * Executor is closed, this is a final state.
 		 */
 		CLOSED
-	}
-
-	/**
-	 * Result of an atomic execution admission.
-	 */
-	private enum Admission {
-		REJECTED,
-		PENDING,
-		RUNNING
 	}
 
 	/**
@@ -173,84 +165,50 @@ public class ManagedTaskExecutor implements AutoCloseable {
 
 	/**
 	 * Executes a task on the calling thread, or retains it as the latest pending task if sequential execution is busy.
-	 * Pending tasks execute on the thread that owns the running execution.
+	 * Pending tasks execute on the thread that owns the running execution. If a task throws, pending work is discarded
+	 * and the exception propagates normally.
 	 *
 	 * @param task the task to execute
 	 * @return true if accepted (running or pending), false if disabled or closed
 	 */
 	public boolean execute(final Runnable task) {
 		Objects.requireNonNull(task, "task must not be null");
-		Admission admission = startExecution(task);
-		if (Admission.REJECTED == admission) {
-			return false;
+		lock.lock();
+		try {
+			if (State.ENABLED != state) {
+				return false;
+			}
+			if (ExecutionPolicy.SEQUENTIAL == executionPolicy && 0 != running) {
+				pendingTask = task;
+				return true;
+			}
+			++running;
+		} finally {
+			lock.unlock();
 		}
-		if (Admission.RUNNING == admission) {
-			runTasks(task);
+		Runnable current = task;
+		while (null != current) {
+			boolean completed = false;
+			try {
+				current.run();
+				completed = true;
+			} finally {
+				current = finishExecution(completed);
+			}
 		}
 		return true;
 	}
 
 	/**
-	 * Atomically admits an execution or replaces the pending sequential task.
+	 * Transfers ownership to the pending task after successful completion, or releases ownership.
+	 * Pending work is discarded if the running task fails.
 	 *
-	 * @param task the submitted task
-	 * @return admission result
+	 * @param completed whether the task completed normally
+	 * @return the next task, or null if execution is finished
 	 */
-	private Admission startExecution(final Runnable task) {
+	private Runnable finishExecution(final boolean completed) {
 		return atomic(() -> {
-			if (State.ENABLED != state) {
-				return Admission.REJECTED;
-			}
-			if (ExecutionPolicy.SEQUENTIAL == executionPolicy && 0 != running) {
-				pendingTask = task;
-				return Admission.PENDING;
-			}
-			++running;
-			return Admission.RUNNING;
-		});
-	}
-
-	/**
-	 * Executes admitted tasks outside the lock, retaining ownership across sequential handovers.
-	 * The first failure is propagated to the executing caller after pending work has been drained.
-	 *
-	 * @param task the first admitted task
-	 */
-	private void runTasks(final Runnable task) {
-		Runnable current = task;
-		Throwable failure = null;
-		while (null != current) {
-			try {
-				current.run();
-			} catch (Throwable e) {
-				if (null == failure) {
-					failure = e;
-				} else if (failure != e) {
-					failure.addSuppressed(e);
-				}
-			} finally {
-				current = finishExecution();
-			}
-		}
-		if (failure instanceof RuntimeException exception) {
-			throw exception;
-		}
-		if (failure instanceof Error error) {
-			throw error;
-		}
-		if (null != failure) {
-			throw new IllegalStateException("Unexpected checked exception from task", failure);
-		}
-	}
-
-	/**
-	 * Atomically transfers execution ownership to a pending task or releases it.
-	 *
-	 * @return the next admitted task, or null if execution is finished
-	 */
-	private Runnable finishExecution() {
-		return atomic(() -> {
-			Runnable next = pendingTask;
+			Runnable next = completed ? pendingTask : null;
 			pendingTask = null;
 			if (null == next) {
 				--running;
