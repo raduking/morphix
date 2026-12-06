@@ -13,7 +13,7 @@
 package org.morphix.lang.thread;
 
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
 import org.morphix.reflection.Constructors;
 
@@ -68,43 +68,6 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	}
 
 	/**
-	 * Lifecycle and number of admitted executions, updated together.
-	 *
-	 * @param state the lifecycle
-	 * @param running the number of admitted executions
-	 */
-	private record Status(State state, int running) {
-
-		/**
-		 * Returns a new status with the given next state and the same number of admitted executions.
-		 *
-		 * @param nextState the next state
-		 * @return a new status object
-		 */
-		Status withState(final State nextState) {
-			return new Status(nextState, running);
-		}
-
-		/**
-		 * Returns a new status with the same state and executions plus 1.
-		 *
-		 * @return a new status with the same state and executions plus 1
-		 */
-		Status start() {
-			return new Status(state, running + 1);
-		}
-
-		/**
-		 * Returns a new status with the same state and executions minus 1.
-		 *
-		 * @return a new status with the same state and executions minus 1
-		 */
-		Status finish() {
-			return new Status(state, running - 1);
-		}
-	}
-
-	/**
 	 * Default configuration.
 	 */
 	public static class Default {
@@ -128,9 +91,19 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	private final ExecutionPolicy executionPolicy;
 
 	/**
-	 * The current status.
+	 * Guards lifecycle and execution ownership. Never held while running a task.
 	 */
-	private final AtomicReference<Status> status = new AtomicReference<>(new Status(State.DISABLED, 0));
+	private final ReentrantLock lock = new ReentrantLock();
+
+	/**
+	 * The current lifecycle state, guarded by {@link #lock}.
+	 */
+	private State state = State.DISABLED;
+
+	/**
+	 * The number of admitted executions, guarded by {@link #lock}.
+	 */
+	private int running;
 
 	/**
 	 * Creates a disabled executor with the default execution policy.
@@ -155,13 +128,19 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @throws IllegalStateException if closed
 	 */
 	public boolean enable() {
-		Status previous = status.getAndUpdate(current -> State.DISABLED == current.state()
-				? current.withState(State.ENABLED)
-				: current);
-		if (State.CLOSED == previous.state()) {
-			throw new IllegalStateException("Cannot enable a closed managed task executor");
+		lock.lock();
+		try {
+			if (State.CLOSED == state) {
+				throw new IllegalStateException("Cannot enable a closed managed task executor");
+			}
+			if (State.ENABLED == state) {
+				return false;
+			}
+			state = State.ENABLED;
+			return true;
+		} finally {
+			lock.unlock();
 		}
-		return State.DISABLED == previous.state();
 	}
 
 	/**
@@ -170,10 +149,16 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if newly disabled
 	 */
 	public boolean disable() {
-		Status previous = status.getAndUpdate(current -> State.ENABLED == current.state()
-				? current.withState(State.DISABLED)
-				: current);
-		return State.ENABLED == previous.state();
+		lock.lock();
+		try {
+			if (State.ENABLED != state) {
+				return false;
+			}
+			state = State.DISABLED;
+			return true;
+		} finally {
+			lock.unlock();
+		}
 	}
 
 	/**
@@ -191,7 +176,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 			task.run();
 			return true;
 		} finally {
-			status.updateAndGet(Status::finish);
+			finishExecution();
 		}
 	}
 
@@ -201,17 +186,30 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if admitted
 	 */
 	private boolean startExecution() {
-		while (true) {
-			Status current = status.get();
-			if (State.ENABLED != current.state()) {
+		lock.lock();
+		try {
+			if (State.ENABLED != state) {
 				return false;
 			}
-			if (ExecutionPolicy.SEQUENTIAL == executionPolicy && 0 != current.running()) {
+			if (ExecutionPolicy.SEQUENTIAL == executionPolicy && 0 != running) {
 				return false;
 			}
-			if (status.compareAndSet(current, current.start())) {
-				return true;
-			}
+			++running;
+			return true;
+		} finally {
+			lock.unlock();
+		}
+	}
+
+	/**
+	 * Releases execution ownership after a task returns or throws.
+	 */
+	private void finishExecution() {
+		lock.lock();
+		try {
+			--running;
+		} finally {
+			lock.unlock();
 		}
 	}
 
@@ -221,7 +219,12 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if enabled
 	 */
 	public boolean isEnabled() {
-		return State.ENABLED == status.get().state();
+		lock.lock();
+		try {
+			return State.ENABLED == state;
+		} finally {
+			lock.unlock();
+		}
 	}
 
 	/**
@@ -239,7 +242,12 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if running
 	 */
 	public boolean isRunning() {
-		return 0 != status.get().running();
+		lock.lock();
+		try {
+			return 0 != running;
+		} finally {
+			lock.unlock();
+		}
 	}
 
 	/**
@@ -248,7 +256,12 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if closed
 	 */
 	public boolean isClosed() {
-		return State.CLOSED == status.get().state();
+		lock.lock();
+		try {
+			return State.CLOSED == state;
+		} finally {
+			lock.unlock();
+		}
 	}
 
 	/**
@@ -265,6 +278,11 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 */
 	@Override
 	public void close() {
-		status.updateAndGet(current -> current.withState(State.CLOSED));
+		lock.lock();
+		try {
+			state = State.CLOSED;
+		} finally {
+			lock.unlock();
+		}
 	}
 }
