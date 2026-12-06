@@ -14,6 +14,7 @@ package org.morphix.async;
 
 import java.util.concurrent.Future;
 
+import org.morphix.lang.retry.Retry;
 import org.morphix.reflection.Constructors;
 
 /**
@@ -59,5 +60,16 @@ public final class Futures {
 	 */
 	public static boolean cancel(final Future<?> task, final boolean interrupt) {
 		return null != task && task.cancel(interrupt);
+	}
+	/**
+	 * Attempts cancellation until the task is done or the retry policy is exhausted.
+	 *
+	 * @param task the task to cancel
+	 * @param interrupt whether to interrupt the thread executing the task
+	 * @param retry cancellation retry policy
+	 * @return true if the task is absent, done or successfully cancelled
+	 */
+	public static boolean cancel(final Future<?> task, final boolean interrupt, final Retry retry) {
+		return retry.until(() -> isDone(task) || cancel(task, interrupt), Boolean::booleanValue);
 	}
 }
