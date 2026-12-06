@@ -21,7 +21,9 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 import org.morphix.async.Futures;
+import org.morphix.lang.Nullables;
 import org.morphix.lang.retry.Retry;
+import org.morphix.reflection.Constructors;
 
 /**
  * Manages the lifecycle and sequential execution of tasks.
@@ -57,6 +59,26 @@ public class ManagedTaskExecutor implements AutoCloseable {
 		 * Executor is closed, this is a final state.
 		 */
 		CLOSED
+	}
+
+	/**
+	 * Name space class for default values. The task cancellation retry strategy defaults to {@link Retry#noRetry()}.
+	 *
+	 * @author Radu Sebastian LAZIN
+	 */
+	public static class Default {
+
+		/**
+		 * Default behavior for task cancellation - do not interrupt running tasks.
+		 */
+		public static final boolean INTERRUPT_ON_CANCEL = false;
+
+		/**
+		 * Hide constructor.
+		 */
+		private Default() {
+			throw Constructors.unsupportedOperationException();
+		}
 	}
 
 	/**
@@ -105,42 +127,23 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	private Runnable nextTask;
 
 	/**
-	 * Creates a disabled executor for synchronous execution.
+	 * Constructor with builder.
+	 *
+	 * @param builder the builder
 	 */
-	public ManagedTaskExecutor() {
-		this(null);
+	private ManagedTaskExecutor(final Builder builder) {
+		this.scheduler = builder.scheduler;
+		this.interruptOnCancel = builder.interruptOnCancel;
+		this.taskCancelRetry = Nullables.nonNullOrDefault(builder.taskCancelRetry, Retry::noRetry);
 	}
 
 	/**
-	 * Creates a disabled executor with an externally managed scheduler.
+	 * Creates a new builder for {@link ManagedTaskExecutor}.
 	 *
-	 * @param scheduler externally managed scheduler, or null for synchronous execution only
+	 * @return the builder
 	 */
-	public ManagedTaskExecutor(final ScheduledExecutorService scheduler) {
-		this(scheduler, false);
-	}
-
-	/**
-	 * Creates a disabled executor with configurable interruption on cancellation.
-	 *
-	 * @param scheduler externally managed scheduler, or null for synchronous execution only
-	 * @param interruptOnCancel whether to interrupt the running task on disable or close
-	 */
-	public ManagedTaskExecutor(final ScheduledExecutorService scheduler, final boolean interruptOnCancel) {
-		this(scheduler, interruptOnCancel, Retry.noRetry());
-	}
-
-	/**
-	 * Creates a disabled executor with configurable cancellation.
-	 *
-	 * @param scheduler externally managed scheduler, or null for synchronous execution only
-	 * @param interruptOnCancel whether to interrupt the running task on disable or close
-	 * @param taskCancelRetry retry policy for scheduled task cancellation
-	 */
-	public ManagedTaskExecutor(final ScheduledExecutorService scheduler, final boolean interruptOnCancel, final Retry taskCancelRetry) {
-		this.scheduler = scheduler;
-		this.interruptOnCancel = interruptOnCancel;
-		this.taskCancelRetry = Objects.requireNonNull(taskCancelRetry, "taskCancelRetry must not be null");
+	public static Builder builder() {
+		return new Builder();
 	}
 
 	/**
@@ -412,10 +415,22 @@ public class ManagedTaskExecutor implements AutoCloseable {
 		return atomic(() -> State.CLOSED == state);
 	}
 
+	/**
+	 * Executes a supplier while holding the executor lock.
+	 *
+	 * @param <T> the result type
+	 * @param supplier the supplier to execute
+	 * @return the supplier result
+	 */
 	private <T> T atomic(final Supplier<T> supplier) {
 		return Synchronized.with(lock, supplier);
 	}
 
+	/**
+	 * Executes a runnable while holding the executor lock.
+	 *
+	 * @param runnable the runnable to execute
+	 */
 	private void atomic(final Runnable runnable) {
 		Synchronized.with(lock, runnable);
 	}
@@ -436,5 +451,76 @@ public class ManagedTaskExecutor implements AutoCloseable {
 			return task;
 		});
 		cancel(previous);
+	}
+	/**
+	 * Builder for {@link ManagedTaskExecutor}.
+	 *
+	 * @author Radu Sebastian LAZIN
+	 */
+	public static class Builder {
+
+		/**
+		 * Externally managed scheduler. Optional, defaults to synchronous execution only.
+		 */
+		private ScheduledExecutorService scheduler;
+
+		/**
+		 * Retry strategy for scheduled task cancellation. Optional, defaults to no retry.
+		 */
+		private Retry taskCancelRetry;
+
+		/**
+		 * Whether to interrupt the running task on disable or close. Optional, defaults to false.
+		 */
+		private boolean interruptOnCancel = Default.INTERRUPT_ON_CANCEL;
+
+		/**
+		 * Hide constructor to enforce usage of builder pattern.
+		 */
+		private Builder() {
+			// empty
+		}
+
+		/**
+		 * Builds the {@link ManagedTaskExecutor} instance with the provided configuration.
+		 *
+		 * @return a new instance of {@link ManagedTaskExecutor}
+		 */
+		public ManagedTaskExecutor build() {
+			return new ManagedTaskExecutor(this);
+		}
+
+		/**
+		 * Sets the externally managed scheduler for executing delayed tasks.
+		 *
+		 * @param scheduler the scheduler, must not be null
+		 * @return this builder for chaining
+		 */
+		public Builder scheduler(final ScheduledExecutorService scheduler) {
+			this.scheduler = Objects.requireNonNull(scheduler, "scheduler must not be null");
+			return this;
+		}
+
+		/**
+		 * Sets the retry strategy for task cancellation.
+		 *
+		 * @param taskCancelRetry the retry strategy for task cancellation, optional, defaults to no retry
+		 * @return this builder for chaining
+		 */
+		public Builder taskCancelRetry(final Retry taskCancelRetry) {
+			this.taskCancelRetry = taskCancelRetry;
+			return this;
+		}
+
+		/**
+		 * Sets whether to interrupt the task thread when canceling.
+		 *
+		 * @param interruptOnCancel whether to interrupt on cancel, optional, defaults to false (do not interrupt)
+		 * @return this builder for chaining
+		 */
+		public Builder interruptOnCancel(final boolean interruptOnCancel) {
+			this.interruptOnCancel = interruptOnCancel;
+			return this;
+		}
 	}
 }
