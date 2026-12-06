@@ -24,8 +24,8 @@ import org.morphix.reflection.Constructors;
  * An executor starts disabled. Closing is permanent. Disabling or closing does not release ownership of a running task:
  * ownership is released only when the task returns or throws.
  * <p>
- * This initial implementation supports synchronous execution. A sequential executor rejects immediate execution
- * requests while busy until pending task support is introduced.
+ * An idle executor executes on the calling thread. A busy sequential executor retains only the latest pending task,
+ * which executes on the running task's thread after completion. Disabling or closing discards pending work.
  *
  * @author Radu Sebastian LAZIN
  */
@@ -69,6 +69,15 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	}
 
 	/**
+	 * Result of an atomic execution admission.
+	 */
+	private enum Admission {
+		REJECTED,
+		PENDING,
+		RUNNING
+	}
+
+	/**
 	 * Default configuration.
 	 */
 	public static class Default {
@@ -107,6 +116,11 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	private int running;
 
 	/**
+	 * The latest pending sequential task, guarded by {@link #lock}.
+	 */
+	private Runnable pendingTask;
+
+	/**
 	 * Creates a disabled executor with the default execution policy.
 	 */
 	public ManagedTaskExecutor() {
@@ -142,7 +156,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	}
 
 	/**
-	 * Disables admission of new tasks without interrupting admitted tasks.
+	 * Disables admission and discards pending work without interrupting admitted tasks.
 	 *
 	 * @return true if newly disabled
 	 */
@@ -152,54 +166,106 @@ public class ManagedTaskExecutor implements AutoCloseable {
 				return false;
 			}
 			state = State.DISABLED;
+			pendingTask = null;
 			return true;
 		});
 	}
 
 	/**
-	 * Executes a task synchronously if enabled and allowed by the execution policy.
+	 * Executes a task on the calling thread, or retains it as the latest pending task if sequential execution is busy.
+	 * Pending tasks execute on the thread that owns the running execution.
 	 *
 	 * @param task the task to execute
-	 * @return true if executed, false if not admitted
+	 * @return true if accepted (running or pending), false if disabled or closed
 	 */
 	public boolean execute(final Runnable task) {
 		Objects.requireNonNull(task, "task must not be null");
-		if (!startExecution()) {
+		Admission admission = startExecution(task);
+		if (Admission.REJECTED == admission) {
 			return false;
 		}
-		try {
-			task.run();
-			return true;
-		} finally {
-			finishExecution();
+		if (Admission.RUNNING == admission) {
+			runTasks(task);
+		}
+		return true;
+	}
+
+	/**
+	 * Atomically admits an execution or replaces the pending sequential task.
+	 *
+	 * @param task the submitted task
+	 * @return admission result
+	 */
+	private Admission startExecution(final Runnable task) {
+		return atomic(() -> {
+			if (State.ENABLED != state) {
+				return Admission.REJECTED;
+			}
+			if (ExecutionPolicy.SEQUENTIAL == executionPolicy && 0 != running) {
+				pendingTask = task;
+				return Admission.PENDING;
+			}
+			++running;
+			return Admission.RUNNING;
+		});
+	}
+
+	/**
+	 * Executes admitted tasks outside the lock, retaining ownership across sequential handovers.
+	 * The first failure is propagated to the executing caller after pending work has been drained.
+	 *
+	 * @param task the first admitted task
+	 */
+	private void runTasks(final Runnable task) {
+		Runnable current = task;
+		Throwable failure = null;
+		while (null != current) {
+			try {
+				current.run();
+			} catch (Throwable e) {
+				if (null == failure) {
+					failure = e;
+				} else if (failure != e) {
+					failure.addSuppressed(e);
+				}
+			} finally {
+				current = finishExecution();
+			}
+		}
+		if (failure instanceof RuntimeException exception) {
+			throw exception;
+		}
+		if (failure instanceof Error error) {
+			throw error;
+		}
+		if (null != failure) {
+			throw new IllegalStateException("Unexpected checked exception from task", failure);
 		}
 	}
 
 	/**
-	 * Atomically admits an execution without changing lifecycle.
+	 * Atomically transfers execution ownership to a pending task or releases it.
 	 *
-	 * @return true if admitted
+	 * @return the next admitted task, or null if execution is finished
 	 */
-	private boolean startExecution() {
+	private Runnable finishExecution() {
 		return atomic(() -> {
-			if (State.ENABLED != state) {
-				return false;
+			Runnable next = pendingTask;
+			pendingTask = null;
+			if (null == next) {
+				--running;
 			}
-			if (ExecutionPolicy.SEQUENTIAL == executionPolicy && 0 != running) {
-				return false;
-			}
-			++running;
-			return true;
+			return next;
 		});
 	}
 
 	/**
-	 * Releases execution ownership after a task returns or throws.
+	 * Returns whether a sequential task is waiting for execution.
+	 *
+	 * @return true if a task is pending
 	 */
-	private void finishExecution() {
-		atomic(() -> {
-			--running;
-		});
+	public boolean isPending() {
+		return atomic(() -> null != pendingTask);
 	}
 
 	/**
@@ -256,12 +322,13 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	}
 
 	/**
-	 * Permanently disables admission. Admitted tasks retain ownership until they finish.
+	 * Permanently disables admission and discards pending work. Admitted tasks retain ownership until they finish.
 	 */
 	@Override
 	public void close() {
 		atomic(() -> {
 			state = State.CLOSED;
+			pendingTask = null;
 		});
 	}
 }
