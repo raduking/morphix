@@ -49,6 +49,7 @@ public final class Futures {
 	public static boolean isNotDone(final Future<?> task) {
 		return !isDone(task);
 	}
+
 	/**
 	 * Attempts to cancel the given task if it is not {@code null}.
 	 *

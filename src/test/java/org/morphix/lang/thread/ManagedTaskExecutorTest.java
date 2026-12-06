@@ -309,6 +309,7 @@ class ManagedTaskExecutorTest {
 	}
 
 	@Test
+	@SuppressWarnings("resource")
 	void shouldIgnoreObsoleteScheduledCallback() {
 		ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
 		ScheduledFuture<?> firstFuture = mock(ScheduledFuture.class);
