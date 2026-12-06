@@ -338,11 +338,10 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * Cancels a detached future outside the lock, without interrupting running tasks.
 	 *
 	 * @param task the detached future
+	 * @return true if the task is absent, done or successfully canceled
 	 */
-	private void cancel(final ScheduledFuture<?> task) {
-		if (Futures.isNotDone(task)) {
-			Futures.cancel(task, false, taskCancelRetry);
-		}
+	private boolean cancel(final ScheduledFuture<?> task) {
+		return Futures.isDone(task) || Futures.cancel(task, false, taskCancelRetry);
 	}
 
 	/**
@@ -439,7 +438,8 @@ public class ManagedTaskExecutor implements AutoCloseable {
 
 	/**
 	 * Permanently disables admission, discards pending work and shuts down the scheduler if managed. The shutdown does not
-	 * wait for termination, allowing a running task to close its own executor.
+	 * wait for termination, allowing a running task to close its own executor. If cancellation fails, forced shutdown
+	 * may interrupt scheduler threads regardless of the interrupt-on-cancel configuration.
 	 */
 	@Override
 	public void close() {
@@ -456,21 +456,32 @@ public class ManagedTaskExecutor implements AutoCloseable {
 		} finally {
 			lock.unlock();
 		}
+		boolean canceled = false;
 		try {
-			cancel(previous);
+			canceled = cancel(previous);
 		} finally {
-			closeScheduler();
+			closeScheduler(canceled);
 		}
 	}
 
 	/**
-	 * Shuts down the scheduler if managed, without waiting for its termination.
+	 * Shuts down the scheduler if managed, without waiting for its termination. If cancellation failed, forces shutdown
+	 * to prevent delayed callbacks from keeping the scheduler alive.
+	 *
+	 * @param canceled whether the scheduled task was successfully canceled or already done
 	 */
 	@SuppressWarnings("resource")
-	private void closeScheduler() {
+	private void closeScheduler(final boolean canceled) {
 		if (null != scheduler) {
 			try {
-				scheduler.closeIfManaged(() -> scheduler.unwrap().shutdown());
+				scheduler.closeIfManaged(() -> {
+					ScheduledExecutorService executor = scheduler.unwrap();
+					if (canceled) {
+						executor.shutdown();
+					} else {
+						executor.shutdownNow();
+					}
+				});
 			} catch (RuntimeException e) {
 				throw e;
 			} catch (Exception e) {
