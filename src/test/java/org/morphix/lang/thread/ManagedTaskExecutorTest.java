@@ -35,6 +35,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.mockito.ArgumentCaptor;
 import org.morphix.lang.function.Runnables;
+import org.morphix.lang.resource.ScopedResource;
 
 /**
  * Test class for {@link ManagedTaskExecutor}.
@@ -280,7 +281,7 @@ class ManagedTaskExecutorTest {
 	@Timeout(10)
 	void shouldScheduleTaskForDelayedExecution() throws Exception {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).build()) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).build()) {
 			CountDownLatch ran = new CountDownLatch(1);
 			executor.enable();
 
@@ -294,7 +295,7 @@ class ManagedTaskExecutorTest {
 	@Timeout(10)
 	void shouldReplaceScheduledTaskInSequentialMode() throws Exception {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).build()) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).build()) {
 			Runnable replaced = mock(Runnable.class);
 			CountDownLatch ran = new CountDownLatch(1);
 			executor.enable();
@@ -318,7 +319,7 @@ class ManagedTaskExecutorTest {
 		when(scheduler.schedule(callbacks.capture(), anyLong(), any(TimeUnit.class)))
 				.thenAnswer(invocation -> callbacks.getAllValues().size() == 1 ? firstFuture : secondFuture);
 
-		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).build()) {
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).build()) {
 			Runnable first = mock(Runnable.class);
 			Runnable second = mock(Runnable.class);
 			executor.enable();
@@ -345,7 +346,7 @@ class ManagedTaskExecutorTest {
 	@Timeout(10)
 	void shouldRetainDelayedTaskUntilRunningTaskFinishes() throws Exception {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).build()) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).build()) {
 			Runnable next = mock(Runnable.class);
 			executor.enable();
 
@@ -369,7 +370,7 @@ class ManagedTaskExecutorTest {
 	@Timeout(10)
 	void shouldCancelScheduledTaskWhenDisabled() {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).build()) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).build()) {
 			scheduler.setRemoveOnCancelPolicy(true);
 			Runnable task = mock(Runnable.class);
 			executor.enable();
@@ -387,7 +388,7 @@ class ManagedTaskExecutorTest {
 	@Timeout(10)
 	void shouldReplaceDelayedTaskWithImmediateTask() {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).build()) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).build()) {
 			Runnable replaced = mock(Runnable.class);
 			Runnable latest = mock(Runnable.class);
 			executor.enable();
@@ -405,7 +406,7 @@ class ManagedTaskExecutorTest {
 	@Timeout(10)
 	void shouldReplaceImmediatePendingTaskWithDelayedTask() {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).build()) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).build()) {
 			Runnable replaced = mock(Runnable.class);
 			Runnable latest = mock(Runnable.class);
 			executor.enable();
@@ -425,7 +426,7 @@ class ManagedTaskExecutorTest {
 	@Test
 	void shouldCancelScheduledTasksOnCloseWithoutClosingScheduler() {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).build()) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).build()) {
 			scheduler.setRemoveOnCancelPolicy(true);
 			executor.enable();
 			assertThat(executor.schedule(Runnables.doNothing(), Duration.ofDays(1)), is(true));
@@ -483,7 +484,7 @@ class ManagedTaskExecutorTest {
 		CountDownLatch finish = new CountDownLatch(1);
 
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(scheduler).interruptOnCancel(true).build()) {
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder().scheduler(ScopedResource.unmanaged(scheduler)).interruptOnCancel(true).build()) {
 			executor.enable();
 			try {
 				assertThat(executor.schedule(() -> {
@@ -506,6 +507,47 @@ class ManagedTaskExecutorTest {
 			} finally {
 				finish.countDown();
 			}
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	void shouldCloseManagedScheduler() throws Exception {
+		try (var scheduler = new ScheduledThreadPoolExecutor(1);
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+						.scheduler(ScopedResource.managed(scheduler))
+						.build()) {
+			executor.enable();
+			Runnable task = mock(Runnable.class);
+			assertThat(executor.schedule(task, Duration.ofDays(1)), is(true));
+
+			executor.close();
+
+			assertThat(scheduler.isShutdown(), is(true));
+			assertThat(scheduler.awaitTermination(5, TimeUnit.SECONDS), is(true));
+			assertThat(executor.isNotScheduled(), is(true));
+			verify(task, never()).run();
+		}
+	}
+
+	@Test
+	@Timeout(10)
+	void shouldAllowScheduledTaskToCloseItsManagedExecutor() throws Exception {
+		CountDownLatch closed = new CountDownLatch(1);
+		try (var scheduler = new ScheduledThreadPoolExecutor(1);
+				ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+						.scheduler(ScopedResource.managed(scheduler))
+						.build()) {
+			executor.enable();
+			assertThat(executor.schedule(() -> {
+				executor.close();
+				closed.countDown();
+			}, Duration.ZERO), is(true));
+
+			assertThat(closed.await(5, TimeUnit.SECONDS), is(true));
+			assertThat(scheduler.awaitTermination(5, TimeUnit.SECONDS), is(true));
+			assertThat(executor.isClosed(), is(true));
+			assertThat(executor.isRunning(), is(false));
 		}
 	}
 
