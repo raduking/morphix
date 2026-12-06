@@ -266,11 +266,8 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * Cancels the waiting future without interrupting running tasks. Called while holding the lock.
 	 */
 	private void cancelScheduledTask() {
-		if (null != scheduledTask) {
-			ScheduledFuture<?> future = scheduledTask;
-			scheduledTask = null;
-			future.cancel(false);
-		}
+		Futures.cancel(scheduledTask, false);
+		scheduledTask = null;
 	}
 
 	/**
