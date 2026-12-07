@@ -14,11 +14,10 @@ package org.morphix.lang.cache;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.Supplier;
 
-import org.morphix.lang.function.Runnables;
-import org.morphix.lang.thread.Synchronized;
+import org.morphix.lang.thread.Lockable;
 
 /**
  * A thread-safe concurrent strict LRU (Least Recently Used) cache implementation. This implementation guarantees strict
@@ -39,7 +38,7 @@ import org.morphix.lang.thread.Synchronized;
  *
  * @author Radu Sebastian LAZIN
  */
-public class ConcurrentStrictLRUCache<K, V> extends StrictLRUCache<K, V> {
+public class ConcurrentStrictLRUCache<K, V> extends StrictLRUCache<K, V> implements Lockable {
 
 	/**
 	 * A lock used to synchronize write operations on the cache.
@@ -125,22 +124,10 @@ public class ConcurrentStrictLRUCache<K, V> extends StrictLRUCache<K, V> {
 	}
 
 	/**
-	 * Executes an action while holding the modify lock.
-	 *
-	 * @param <T> action result type
-	 * @param action action to execute
-	 * @return the action result
+	 * @see Lockable#lock()
 	 */
-	<T> T locked(final Supplier<T> action) {
-		return Synchronized.with(modifyLock, action);
-	}
-
-	/**
-	 * Executes an action while holding the modify lock.
-	 *
-	 * @param action action to execute
-	 */
-	void locked(final Runnable action) {
-		locked(Runnables.toSupplier(action));
+	@Override
+	public Lock lock() {
+		return this.modifyLock;
 	}
 }
