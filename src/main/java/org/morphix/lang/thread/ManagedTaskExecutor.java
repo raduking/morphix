@@ -13,7 +13,6 @@
 package org.morphix.lang.thread;
 
 import java.time.Duration;
-import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
@@ -105,27 +104,34 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	private final IntConsumer remainingTasks;
 
 	/**
-	 * A waiting task and its scheduler future. Identity invalidates obsolete callbacks.
-	 * A null future means that the task is eligible for execution.
+	 * The future of the next task, while its delay has not been processed, guarded by {@link #lock}.
 	 */
-	private static class Submission {
-
-		private final Runnable task;
-		private volatile ScheduledFuture<?> future;
-
-		Submission(final Runnable task) {
-			this.task = task;
-		}
-	}
+	private ScheduledFuture<?> scheduledTask;
 
 	/**
-	 * Guards compound lifecycle and execution transitions.
+	 * Identifies the current scheduled submission, guarded by {@link #lock}.
+	 */
+	private long scheduleVersion;
+
+	/**
+	 * Guards lifecycle and execution ownership. Never held while running a task.
 	 */
 	private final ReentrantLock lock = new ReentrantLock();
 
-	private volatile State state = State.DISABLED;
-	private volatile Thread runningThread;
-	private volatile Submission pending;
+	/**
+	 * The current lifecycle state, guarded by {@link #lock}.
+	 */
+	private State state = State.DISABLED;
+
+	/**
+	 * The thread owning execution, guarded by {@link #lock}.
+	 */
+	private Thread runningThread;
+
+	/**
+	 * The next sequential task to execute, guarded by {@link #lock}.
+	 */
+	private Runnable nextTask;
 
 	/**
 	 * Constructor with builder.
@@ -156,29 +162,43 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 * @throws IllegalStateException if closed
 	 */
 	public boolean enable() {
-		return locked(this::enableLocked);
-	}
-
-	private boolean enableLocked() {
-		if (State.CLOSED == state) {
-			throw new IllegalStateException("Cannot enable a closed managed task executor");
-		}
-		if (State.ENABLED == state) {
-			return false;
-		}
-		state = State.ENABLED;
-		return true;
+		return locked(() -> {
+			if (State.CLOSED == state) {
+				throw new IllegalStateException("Cannot enable a closed managed task executor");
+			}
+			if (State.ENABLED == state) {
+				return false;
+			}
+			state = State.ENABLED;
+			return true;
+		});
 	}
 
 	/**
-	 * Enables execution and schedules the initial task with no delay.
-	 * A running task retains ownership until it finishes.
+	 * Enables execution and atomically claims the initial task when idle. If execution is still owned by an earlier
+	 * activation, retains a continuation instead. The running task may replace that continuation with its normal next
+	 * submission.
 	 *
-	 * @param task the initial task
+	 * @param initialTask the task to execute when idle
+	 * @param continuation the task to execute when the previous owner releases execution
 	 * @return true if newly enabled
 	 */
-	public boolean enableAndSchedule(final Runnable task) {
-		return submitScheduled(task, Duration.ZERO, true);
+	boolean enable(final Runnable initialTask, final Runnable continuation) {
+		Objects.requireNonNull(initialTask, "initialTask must not be null");
+		Objects.requireNonNull(continuation, "continuation must not be null");
+		Runnable execution = locked(() -> {
+			if (!enable()) {
+				return null;
+			}
+			nextTask = null == runningThread ? initialTask : continuation;
+			Runnable current = startNextTask();
+			return () -> runTasks(current);
+		});
+		if (null == execution) {
+			return false;
+		}
+		execution.run();
+		return true;
 	}
 
 	/**
@@ -187,27 +207,31 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 * @return true if newly disabled
 	 */
 	public boolean disable() {
-		Submission previous;
-		lock.lock();
-		try {
+		Runnable afterDisable = locked(() -> {
 			if (State.ENABLED != state) {
-				return false;
+				return null;
 			}
 			state = State.DISABLED;
-			previous = detachPending();
+			nextTask = null;
+			ScheduledFuture<?> previous = detachScheduledTask();
 			interruptRunningTask();
-		} finally {
-			lock.unlock();
+			return () -> cancel(previous);
+		});
+		if (null == afterDisable) {
+			return false;
 		}
-		cancel(previous);
+		afterDisable.run();
 		return true;
 	}
 
 	/**
 	 * Executes immediately if idle, otherwise replaces the next task.
+	 * <p>
+	 * Accepted waiting tasks may subsequently be replaced or discarded.
 	 *
 	 * @param task the task to execute
 	 * @throws RejectedExecutionException if disabled or closed
+	 * @see Executor#execute(Runnable)
 	 */
 	@Override
 	public void execute(final Runnable task) {
@@ -224,24 +248,25 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 */
 	public boolean tryExecute(final Runnable task) {
 		Objects.requireNonNull(task, "task must not be null");
-		Submission previous;
-		Runnable current;
-		lock.lock();
-		try {
+		Runnable execution = locked(() -> {
 			if (State.ENABLED != state) {
-				return false;
+				return null;
 			}
-			previous = pending;
-			pending = new Submission(task);
-			current = claimPending();
-		} finally {
-			lock.unlock();
+			ScheduledFuture<?> previous = detachScheduledTask();
+			nextTask = task;
+			Runnable current = startNextTask();
+			return () -> {
+				try {
+					cancel(previous);
+				} finally {
+					runTasks(current);
+				}
+			};
+		});
+		if (null == execution) {
+			return false;
 		}
-		try {
-			cancel(previous);
-		} finally {
-			runTasks(current);
-		}
+		execution.run();
 		return true;
 	}
 
@@ -251,94 +276,77 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 * @param task the task to execute
 	 * @param delay delay measured from submission
 	 * @return true if accepted, false if disabled or closed
-	 */
-	public boolean schedule(final Runnable task, final Duration delay) {
-		return submitScheduled(task, delay, false);
-	}
-
-	/**
-	 * Publishes a scheduled submission atomically with its lifecycle transition.
-	 * Cancellation is performed after releasing the lock.
+	 * @throws IllegalStateException if no scheduler was supplied
 	 */
 	@SuppressWarnings("resource")
-	private boolean submitScheduled(final Runnable task, final Duration delay, final boolean enable) {
+	public boolean schedule(final Runnable task, final Duration delay) {
 		Objects.requireNonNull(task, "task must not be null");
 		Objects.requireNonNull(delay, "delay must not be null");
-		Submission previous;
-		Submission submission = new Submission(task);
-		boolean orphan;
-		lock.lock();
-		try {
-			if (enable ? State.ENABLED == state : State.ENABLED != state) {
-				return false;
-			}
-			if (enable && State.CLOSED == state) {
-				throw new IllegalStateException("Cannot enable a closed managed task executor");
+		Runnable afterSchedule = locked(() -> {
+			if (State.ENABLED != state) {
+				return null;
 			}
 			if (null == scheduler) {
 				throw new IllegalStateException("No scheduler configured");
 			}
-			previous = pending;
-			if (enable) {
-				state = State.ENABLED;
+			long version = scheduleVersion + 1;
+			ScheduledFuture<?> future = scheduler.unwrap()
+					.schedule(() -> execute(version), delay.toNanos(), TimeUnit.NANOSECONDS);
+			if (State.ENABLED != state || scheduleVersion + 1 != version) {
+				return () -> cancel(future);
 			}
-			pending = submission;
-			try {
-				submission.future = scheduler.unwrap()
-						.schedule(() -> execute(submission), delay.toNanos(), TimeUnit.NANOSECONDS);
-			} catch (RuntimeException | Error e) {
-				if (pending == submission) {
-					pending = previous;
-					if (enable) {
-						state = State.DISABLED;
-					}
+			ScheduledFuture<?> previous = detachScheduledTask();
+			scheduleVersion = version;
+			scheduledTask = future;
+			nextTask = task;
+			return () -> {
+				if (previous != future) {
+					cancel(previous);
 				}
-				throw e;
-			}
-			orphan = pending != submission;
-		} finally {
-			lock.unlock();
+			};
+		});
+		if (null == afterSchedule) {
+			return false;
 		}
-		try {
-			if (null != previous && previous.future != submission.future) {
-				cancel(previous);
-			}
-		} finally {
-			if (orphan) {
-				cancel(submission);
-			}
-		}
+		afterSchedule.run();
 		return true;
 	}
 
 	/**
-	 * Makes a scheduled submission eligible and claims it if idle.
+	 * Makes the scheduled task eligible and starts it if idle.
+	 *
+	 * @param version scheduled submission identity
 	 */
-	private void execute(final Submission submission) {
+	private void execute(final long version) {
 		Runnable task = locked(() -> {
-			if (pending != submission) {
+			if (version != scheduleVersion || null == scheduledTask) {
 				return null;
 			}
-			submission.future = null;
-			return claimPending();
+			scheduledTask = null;
+			return startNextTask();
 		});
 		runTasks(task);
 	}
 
 	/**
-	 * Claims eligible work while holding the lock.
+	 * Claims the next eligible task. Called while holding the lock.
+	 *
+	 * @return the task to run, or null
 	 */
-	private Runnable claimPending() {
-		if (State.ENABLED != state || null != runningThread || null == pending || null != pending.future) {
+	private Runnable startNextTask() {
+		if (null != runningThread || null != scheduledTask || null == nextTask) {
 			return null;
 		}
-		Runnable task = detachPending().task;
+		Runnable task = nextTask;
+		nextTask = null;
 		runningThread = Thread.currentThread();
 		return task;
 	}
 
 	/**
-	 * Runs tasks outside the lock and transfers ownership on completion.
+	 * Runs tasks outside the lock, handing over ownership on completion.
+	 *
+	 * @param task the first task to run, or null
 	 */
 	private void runTasks(final Runnable task) {
 		Runnable current = task;
@@ -353,33 +361,53 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 		}
 	}
 
+	/**
+	 * Releases ownership and claims the next eligible task atomically.
+	 *
+	 * @param completed whether the task completed normally
+	 * @return the next task to run, or null
+	 */
 	private Runnable finishExecution(final boolean completed) {
-		Submission discarded;
-		lock.lock();
-		try {
-			runningThread = null;
-			if (completed) {
-				return claimPending();
-			}
-			discarded = detachPending();
-		} finally {
-			lock.unlock();
+		if (completed) {
+			return locked(() -> {
+				runningThread = null;
+				return startNextTask();
+			});
 		}
-		cancel(discarded);
+		ScheduledFuture<?> previous = locked(() -> {
+			runningThread = null;
+			nextTask = null;
+			return detachScheduledTask();
+		});
+		cancel(previous);
 		return null;
 	}
 
-	private Submission detachPending() {
-		Submission previous = pending;
-		pending = null;
+	/**
+	 * Detaches the waiting future. Called while holding the lock.
+	 *
+	 * @return the previous scheduled future, or null
+	 */
+	private ScheduledFuture<?> detachScheduledTask() {
+		ScheduledFuture<?> previous = scheduledTask;
+		++scheduleVersion;
+		scheduledTask = null;
 		return previous;
 	}
 
-	private boolean cancel(final Submission submission) {
-		ScheduledFuture<?> future = null == submission ? null : submission.future;
-		return Futures.isDone(future) || Futures.cancel(future, false, taskCancelRetry);
+	/**
+	 * Cancels a detached future outside the lock, without interrupting running tasks.
+	 *
+	 * @param task the detached future
+	 * @return true if the task is absent, done or successfully canceled
+	 */
+	private boolean cancel(final ScheduledFuture<?> task) {
+		return Futures.isDone(task) || Futures.cancel(task, false, taskCancelRetry);
 	}
 
+	/**
+	 * Requests interruption without releasing execution ownership. Called while holding the lock.
+	 */
 	private void interruptRunningTask() {
 		if (interruptOnCancel && null != runningThread) {
 			runningThread.interrupt();
@@ -392,8 +420,7 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 * @return true if a scheduled task is waiting
 	 */
 	public boolean isScheduled() {
-		Submission submission = pending;
-		return null != submission && Futures.isNotDone(submission.future);
+		return locked(() -> Futures.isNotDone(scheduledTask));
 	}
 
 	/**
@@ -411,8 +438,7 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 * @return true if a task is pending
 	 */
 	public boolean isPending() {
-		Submission submission = pending;
-		return null != submission && null == submission.future;
+		return locked(() -> null != nextTask && null == scheduledTask);
 	}
 
 	/**
@@ -421,7 +447,7 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 * @return true if enabled
 	 */
 	public boolean isEnabled() {
-		return State.ENABLED == state;
+		return locked(() -> State.ENABLED == state);
 	}
 
 	/**
@@ -439,7 +465,7 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 * @return true if running
 	 */
 	public boolean isRunning() {
-		return null != runningThread;
+		return locked(() -> null != runningThread);
 	}
 
 	/**
@@ -448,7 +474,7 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 * @return true if closed
 	 */
 	public boolean isClosed() {
-		return State.CLOSED == state;
+		return locked(() -> State.CLOSED == state);
 	}
 
 	/**
@@ -467,23 +493,25 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 */
 	@Override
 	public void close() {
-		Submission previous;
-		lock.lock();
-		try {
+		Runnable afterClose = locked(() -> {
 			if (State.CLOSED == state) {
-				return;
+				return null;
 			}
 			state = State.CLOSED;
-			previous = detachPending();
+			nextTask = null;
+			ScheduledFuture<?> previous = detachScheduledTask();
 			interruptRunningTask();
-		} finally {
-			lock.unlock();
-		}
-		boolean canceled = false;
-		try {
-			canceled = cancel(previous);
-		} finally {
-			closeScheduler(canceled);
+			return () -> {
+				boolean canceled = false;
+				try {
+					canceled = cancel(previous);
+				} finally {
+					closeScheduler(canceled);
+				}
+			};
+		});
+		if (null != afterClose) {
+			afterClose.run();
 		}
 	}
 
@@ -518,9 +546,10 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 		if (canceled) {
 			executor.shutdown();
 		} else {
-			List<Runnable> remaining = executor.shutdownNow();
-			remainingTasks.accept(remaining.size());
-			if (!terminationTimeout.isZero() && runningThread != Thread.currentThread()) {
+			var remaining = executor.shutdownNow();
+			int count = null == remaining ? 0 : remaining.size();
+			remainingTasks.accept(count);
+			if (!terminationTimeout.isZero() && !locked(() -> runningThread == Thread.currentThread())) {
 				executor.awaitTermination(terminationTimeout.toMillis(), TimeUnit.MILLISECONDS);
 			}
 		}
