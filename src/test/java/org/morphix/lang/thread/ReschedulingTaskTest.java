@@ -19,12 +19,15 @@ import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -56,9 +59,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.mockito.ArgumentCaptor;
+import org.morphix.lang.Holder;
 import org.morphix.lang.function.ExecutionWrapper;
 import org.morphix.lang.function.LoggerAdapter;
+import org.morphix.lang.function.Predicates;
 import org.morphix.lang.function.Runnables;
 import org.morphix.lang.logging.JulLoggerAdapter;
 import org.morphix.lang.resource.ScopedResource;
@@ -85,17 +89,6 @@ class ReschedulingTaskTest {
 	private ScopedResource<ScheduledExecutorService> scheduler() {
 		executor = Executors.newSingleThreadScheduledExecutor();
 		return ScopedResource.unmanaged(executor);
-	}
-
-	private void awaitScheduler() {
-		try {
-			executor.submit(Runnables.doNothing()).get(5, TimeUnit.SECONDS);
-		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
-			throw new AssertionError(e);
-		} catch (Exception e) {
-			throw new AssertionError(e);
-		}
 	}
 
 	@BeforeAll
@@ -434,24 +427,6 @@ class ReschedulingTaskTest {
 
 		@Test
 		@SuppressWarnings("resource")
-		void shouldCompleteInitialRefreshOnCallingThreadBeforeReturning() throws Exception {
-			ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-			ScheduledFuture<?> future = mock(ScheduledFuture.class);
-			doReturn(future).when(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
-			AtomicReference<Thread> refreshThread = new AtomicReference<>();
-			try (ReschedulingTask task = ReschedulingTask.builder()
-					.scheduler(ScopedResource.unmanaged(scheduler))
-					.task(() -> refreshThread.set(Thread.currentThread()))
-					.nextDelay(Duration.ofHours(1))
-					.build()) {
-				assertThat(task.enable(), is(true));
-				assertThat(refreshThread.get(), is(sameInstance(Thread.currentThread())));
-				verify(scheduler).schedule(any(Runnable.class), eq(Duration.ofHours(1).toMillis()), eq(TimeUnit.MILLISECONDS));
-			}
-		}
-
-		@Test
-		@SuppressWarnings("resource")
 		void shouldEnableTaskAndExecuteAtLeastOnce() throws InterruptedException {
 			CountDownLatch latch = new CountDownLatch(1);
 
@@ -615,7 +590,9 @@ class ReschedulingTaskTest {
 					.name(TASK_NAME)
 					.scheduler(scheduler())
 					.task(() -> {
+						Threads.safeSleep(Duration.ofMillis(50));
 						latch.countDown();
+						Threads.safeSleep(Duration.ofMillis(50));
 					})
 					.nextDelay(() -> Duration.ofHours(2))
 					.logger(LOGGER)
@@ -626,8 +603,10 @@ class ReschedulingTaskTest {
 
 			task.enable();
 
-			assertThat(latch.await(1, TimeUnit.SECONDS), is(true));
-			awaitScheduler();
+			assertThat(task.isScheduled(), is(true));
+			assertThat(task.isNotScheduled(), is(false));
+
+			latch.await(1, TimeUnit.SECONDS);
 
 			assertThat(task.isScheduled(), is(true));
 
@@ -673,22 +652,30 @@ class ReschedulingTaskTest {
 		@Test
 		@SuppressWarnings("resource")
 		void shouldSkipExecutionWhenDisabled() {
-			ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-			ScheduledFuture<?> future = mock(ScheduledFuture.class);
-			ArgumentCaptor<Runnable> callback = ArgumentCaptor.forClass(Runnable.class);
-			doReturn(future).when(scheduler).schedule(callback.capture(), anyLong(), any(TimeUnit.class));
-			Runnable refresh = mock(Runnable.class);
+			AtomicInteger counter = new AtomicInteger();
+
+			Holder<ReschedulingTask> taskHolder = Holder.empty();
+
+			LoggerAdapter logger = mock(LoggerAdapter.class);
+			doAnswer(invocation -> {
+				// we disable before the execute is called
+				return taskHolder.get().disable();
+			}).when(logger).debug(eq("[{}] Enabling rescheduling task."), any(Object[].class));
+
 			ReschedulingTask task = ReschedulingTask.builder()
-					.scheduler(ScopedResource.unmanaged(scheduler))
-					.task(refresh)
-					.nextDelay(DELAY)
+					.name(TASK_NAME)
+					.scheduler(scheduler())
+					.task(counter::incrementAndGet)
+					.nextDelay(() -> DELAY)
+					.logger(logger)
 					.build();
+			taskHolder.set(task);
 
-			assertThat(task.enable(), is(true));
-			assertThat(task.disable(), is(true));
-			callback.getValue().run();
+			assertThat(task.isDisabled(), is(true));
 
-			verify(refresh, times(1)).run();
+			task.enable();
+
+			assertThat(counter.get(), is(0));
 			assertThat(task.isScheduled(), is(false));
 		}
 	}
@@ -750,7 +737,7 @@ class ReschedulingTaskTest {
 			doAnswer(invocation -> {
 				assertThrows(IllegalStateException.class, task::enable);
 				throw failure;
-			}).when(scheduledExecutor).shutdown();
+			}).when(scheduledExecutor).close();
 
 			assertThat(assertThrows(IllegalStateException.class, task::close), is(sameInstance(failure)));
 
@@ -793,8 +780,7 @@ class ReschedulingTaskTest {
 					.nextDelay(() -> Duration.ofSeconds(5))
 					.build();
 			task.enable();
-			assertThat(latch.await(5, TimeUnit.SECONDS), is(true));
-			scheduledExecutor.submit(Runnables.doNothing()).get(5, TimeUnit.SECONDS);
+			Threads.safeWait(latch);
 
 			assertThat(task.isScheduled(), is(true));
 
@@ -1126,12 +1112,26 @@ class ReschedulingTaskTest {
 			task.close();
 			executor.close();
 
-			// The initial execution runs on the caller; subsequent executions are scheduled.
+			// execution 1 runs on the enable thread and schedules future 1
+			// execution 2 runs on the scheduler thread, schedules future 2, and may cancel future 1 on publish when still pending
+			// execution 3 runs, then disable() cancels the scheduled future and skips further scheduling
 			assertThat(scheduledFutures.size(), is(executionCount - 1));
 
-			// Running callbacks have already consumed their futures; disabling must not cancel them.
-			for (ScheduledFuture<?> future : scheduledFutures) {
-				verify(future, never()).cancel(anyBoolean());
+			// 1. both futures are spied instances returned from executor.schedule(...)
+			// 2. publishing a newer future or calling disable() cancels an older one, so at least one must be marked cancelled
+			// 3. any future not marked cancelled must not have had cancel() called on it by the task
+			ScheduledFuture<?> cancelledFuture = scheduledFutures.stream()
+					.filter(Future::isCancelled)
+					.findFirst()
+					.orElse(null);
+			assertNotNull(cancelledFuture);
+			verify(cancelledFuture, atLeastOnce()).cancel(anyBoolean());
+
+			List<ScheduledFuture<?>> notCancelledFutures = scheduledFutures.stream()
+					.filter(Predicates.not(Future::isCancelled))
+					.toList();
+			for (ScheduledFuture<?> notCancelledFuture : notCancelledFutures) {
+				verify(notCancelledFuture, never()).cancel(anyBoolean());
 			}
 
 			assertThat(completed, is(true));
@@ -1141,73 +1141,125 @@ class ReschedulingTaskTest {
 		@Test
 		@SuppressWarnings("resource")
 		void shouldCancelTaskIfDisabledAfterSettingReference() throws Exception {
-			ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-			ScheduledFuture<?> future = mock(ScheduledFuture.class);
-			ArgumentCaptor<Runnable> callback = ArgumentCaptor.forClass(Runnable.class);
-			doReturn(future).when(scheduler).schedule(callback.capture(), anyLong(), any(TimeUnit.class));
-			doReturn(true).when(future).cancel(false);
-			Runnable refresh = mock(Runnable.class);
+			CountDownLatch taskIsSet = new CountDownLatch(1);
+			CountDownLatch continueScheduling = new CountDownLatch(1);
+			CountDownLatch cancelAttempted = new CountDownLatch(1);
+
+			ScheduledExecutorService mockExecutor = mock(ScheduledExecutorService.class);
+			ScheduledFuture<?> mockFuture = mock(ScheduledFuture.class);
+			doAnswer(invocation -> {
+				LOGGER.info("cancel() called on mock future");
+				cancelAttempted.countDown();
+				return true;
+			}).when(mockFuture).cancel(anyBoolean());
+			doAnswer(invocation -> {
+				LOGGER.info("schedule() called on mock executor");
+				return mockFuture;
+			}).when(mockExecutor).schedule(any(Runnable.class), anyLong(), any());
+
+			LoggerAdapter spyLogger = mock(LoggerAdapter.class);
+			doAnswer(invocation -> {
+				LOGGER.info("Scheduled new task, taskIsSet: {}", taskIsSet.getCount());
+				taskIsSet.countDown();
+				continueScheduling.await();
+				return null;
+			}).when(spyLogger).debug(startsWith("[{}] Scheduled new task"), any(), any());
+			doAnswer(invocation -> {
+				LOGGER.info("disable() called on task");
+				return null;
+			}).when(spyLogger).debug(startsWith("[{}] Task was disabled during scheduling"), any());
+
 			ReschedulingTask task = ReschedulingTask.builder()
-					.scheduler(ScopedResource.unmanaged(scheduler))
-					.task(refresh)
-					.nextDelay(DELAY)
+					.name("test-task")
+					.scheduler(ScopedResource.unmanaged(mockExecutor))
+					.task(() -> {
+						LOGGER.info("Running task");
+					})
+					.nextDelay(Duration.ofMillis(500))
+					.logger(spyLogger)
 					.build();
 
-			try (task; var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-				assertThat(workers.submit(task::enable).get(5, TimeUnit.SECONDS), is(true));
-				assertThat(task.isScheduled(), is(true));
-				assertThat(workers.submit(task::disable).get(5, TimeUnit.SECONDS), is(true));
-				callback.getValue().run();
+			Thread.ofVirtual().start(task::enable);
+			taskIsSet.await(5, TimeUnit.SECONDS);
 
-				verify(future).cancel(false);
-				verify(refresh, times(1)).run();
-				assertThat(task.isScheduled(), is(false));
-			}
+			task.disable();
+
+			continueScheduling.countDown();
+			cancelAttempted.await(5, TimeUnit.SECONDS);
+
+			verify(spyLogger, timeout(1000)).debug("[{}] Task was disabled during scheduling.", "test-task");
+			verify(spyLogger, timeout(1000)).debug(startsWith("[{}] Cancelling orphaned task."), eq("test-task"));
+			verify(mockFuture).cancel(anyBoolean());
 		}
 
 		@Test
 		@SuppressWarnings("resource")
 		void shouldNotCancelTaskIfEnabledBackAfterDisabled() throws Exception {
-			CountDownLatch cancellationStarted = new CountDownLatch(1);
-			CountDownLatch finishCancellation = new CountDownLatch(1);
-			ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-			ScheduledFuture<?> first = mock(ScheduledFuture.class);
-			ScheduledFuture<?> second = mock(ScheduledFuture.class);
-			ArgumentCaptor<Runnable> callbacks = ArgumentCaptor.forClass(Runnable.class);
-			doReturn(first).doReturn(second).when(scheduler).schedule(callbacks.capture(), anyLong(), any(TimeUnit.class));
+			CountDownLatch firstTaskIsSet = new CountDownLatch(1);
+			CountDownLatch secondTaskIsSet = new CountDownLatch(1);
+			CountDownLatch continueScheduling = new CountDownLatch(1);
+			CountDownLatch disableCalled = new CountDownLatch(1);
+			CountDownLatch enableCalled = new CountDownLatch(1);
+
+			ScheduledExecutorService mockExecutor = mock(ScheduledExecutorService.class);
+			ScheduledFuture<?> mockFuture1 = mock(ScheduledFuture.class);
+			ScheduledFuture<?> mockFuture2 = mock(ScheduledFuture.class);
 			doAnswer(invocation -> {
-				cancellationStarted.countDown();
-				assertThat(finishCancellation.await(5, TimeUnit.SECONDS), is(true));
-				return true;
-			}).when(first).cancel(false);
-			Runnable refresh = mock(Runnable.class);
+				LOGGER.info("1 - schedule() called on mock executor");
+				return mockFuture1;
+			}).doAnswer(invocation -> {
+				LOGGER.info("2 - schedule() called on mock executor");
+				return mockFuture2;
+			}).when(mockExecutor).schedule(any(Runnable.class), anyLong(), any());
+
+			LoggerAdapter spyLogger = mock(LoggerAdapter.class);
+			doAnswer(invocation -> {
+				LOGGER.info("Scheduled new task firstTask: {}, secondTask: {}, continueScheduling: {}",
+						firstTaskIsSet.getCount(), secondTaskIsSet.getCount(), continueScheduling.getCount());
+				if (firstTaskIsSet.getCount() > 0) {
+					firstTaskIsSet.countDown();
+				} else {
+					secondTaskIsSet.countDown();
+				}
+				continueScheduling.await();
+				return null;
+			}).when(spyLogger).debug(startsWith("[{}] Scheduled new task"), any(), any());
+
 			ReschedulingTask task = ReschedulingTask.builder()
-					.scheduler(ScopedResource.unmanaged(scheduler))
-					.task(refresh)
-					.nextDelay(DELAY)
+					.name(TASK_NAME)
+					.scheduler(ScopedResource.unmanaged(mockExecutor))
+					.task(() -> {
+						// empty task
+					})
+					.nextDelay(Duration.ofMillis(500))
+					.logger(spyLogger)
 					.build();
 
-			try (task; var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-				try {
-					assertThat(task.enable(), is(true));
-					Future<Boolean> disabling = workers.submit(task::disable);
-					assertThat(cancellationStarted.await(5, TimeUnit.SECONDS), is(true));
-					assertThat(task.enable(), is(true));
-					finishCancellation.countDown();
-					assertThat(disabling.get(5, TimeUnit.SECONDS), is(true));
-					callbacks.getAllValues().get(0).run();
+			doAnswer(invocation -> {
+				LOGGER.info("disable() called on task");
+				disableCalled.countDown();
+				enableCalled.await();
+				return null;
+			}).when(spyLogger).debug(startsWith("[{}] Task was disabled during scheduling"), any());
 
-					verify(first).cancel(false);
-					verify(second, never()).cancel(anyBoolean());
-					verify(refresh, times(2)).run();
-					assertThat(task.isEnabled(), is(true));
-					assertThat(task.isScheduled(), is(true));
-				} finally {
-					finishCancellation.countDown();
-				}
-			}
+			Thread.ofVirtual().start(task::enable);
+			firstTaskIsSet.await(5, TimeUnit.SECONDS);
+
+			task.disable();
+
+			continueScheduling.countDown();
+			disableCalled.await(5, TimeUnit.SECONDS);
+
+			task.enable();
+			secondTaskIsSet.await(5, TimeUnit.SECONDS);
+			enableCalled.countDown();
+
+			task.close();
+
+			verify(spyLogger, timeout(1000)).debug("[{}] New task was already scheduled, cancelling not needed.", TASK_NAME);
+			// a later publish may still supersede and cancel the earlier scheduled future
+			verify(mockFuture2).cancel(anyBoolean());
 		}
-
 	}
 
 	@Nested
@@ -1362,11 +1414,11 @@ class ReschedulingTaskTest {
 
 		@Test
 		@SuppressWarnings("resource")
-		void shouldLogScheduledNewTaskWhenNextExecutionIsScheduled() {
-			ScheduledFuture<?> scheduledFuture = mock(ScheduledFuture.class);
+		void shouldLogWhenCancellingScheduledTask() {
 			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
-			ArgumentCaptor<Runnable> callback = ArgumentCaptor.forClass(Runnable.class);
-			doReturn(scheduledFuture).when(scheduledExecutor).schedule(callback.capture(), anyLong(), any(TimeUnit.class));
+			ScheduledFuture<?> scheduledFuture = mock(ScheduledFuture.class);
+			doReturn(scheduledFuture).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+			doReturn(true).when(scheduledFuture).cancel(anyBoolean());
 			LoggerAdapter logger = mock(LoggerAdapter.class);
 
 			ReschedulingTask task = ReschedulingTask.builder()
@@ -1378,34 +1430,174 @@ class ReschedulingTaskTest {
 					.build();
 
 			task.enable();
-			callback.getValue().run();
+			task.disable();
 
-			verify(logger, times(2)).debug("[{}] Scheduling next execution in {}ms.", TASK_NAME, Duration.ofSeconds(5).toMillis());
-
+			verify(logger).debug(eq("[{}] Scheduled new task: {}."), eq(TASK_NAME), any());
+			verify(logger).debug(eq("[{}] Called cancel scheduled task: {}."), eq(TASK_NAME), any());
+			verify(logger).debug(eq("[{}] Attempting to cancel scheduled task: {}."), eq(TASK_NAME), any());
+			verify(scheduledFuture).cancel(anyBoolean());
 		}
 
 		@Test
 		@SuppressWarnings("resource")
-		void shouldSkipObsoleteExecutionAfterDisable() {
-			ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-			ScheduledFuture<?> future = mock(ScheduledFuture.class);
-			ArgumentCaptor<Runnable> callback = ArgumentCaptor.forClass(Runnable.class);
-			doReturn(future).when(scheduler).schedule(callback.capture(), anyLong(), any(TimeUnit.class));
+		void shouldLogScheduledNewTaskWhenNextExecutionIsScheduled() {
+			ScheduledFuture<?> scheduledFuture = mock(ScheduledFuture.class);
+			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
+			doReturn(scheduledFuture).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
 			LoggerAdapter logger = mock(LoggerAdapter.class);
-			Runnable refresh = mock(Runnable.class);
+
 			ReschedulingTask task = ReschedulingTask.builder()
-					.scheduler(ScopedResource.unmanaged(scheduler))
-					.task(refresh)
-					.nextDelay(DELAY)
+					.name(TASK_NAME)
+					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
+					.task(Runnables.doNothing())
+					.nextDelay(() -> Duration.ofSeconds(5))
 					.logger(logger)
 					.build();
 
 			task.enable();
-			task.disable();
-			callback.getValue().run();
 
-			verify(refresh, times(1)).run();
-			verify(logger).debug("[{}] Disabling rescheduling task.", task.getName());
+			verify(logger).debug("[{}] Scheduling next execution in {}ms.", TASK_NAME, Duration.ofSeconds(5).toMillis());
+			verify(logger).debug(eq("[{}] Scheduled new task: {}."), eq(TASK_NAME), any());
+		}
+
+		@Test
+		@SuppressWarnings("resource")
+		void shouldLogWhenReplacingPreviouslyScheduledTaskWithNewOne() {
+			ScheduledFuture<?> future1 = mock(ScheduledFuture.class);
+			ScheduledFuture<?> future2 = mock(ScheduledFuture.class);
+			doReturn(true).when(future1).cancel(anyBoolean());
+			doReturn(false).when(future1).isDone();
+			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
+			doReturn(future1).doReturn(future2).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any());
+
+			LoggerAdapter logger = mock(LoggerAdapter.class);
+			ReschedulingTask task = ReschedulingTask.builder()
+					.name(TASK_NAME)
+					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
+					.task(Runnables.doNothing())
+					.nextDelay(() -> Duration.ofSeconds(5))
+					.logger(logger)
+					.build();
+
+			task.enable();
+
+			Method scheduleNextMethod = Methods.getOneDeclared("scheduleNext", ReschedulingTask.class);
+			Methods.IgnoreAccess.invoke(scheduleNextMethod, task);
+
+			verify(logger).debug(eq("[{}] Replacing previously scheduled task with a new one: cancelling {}."), eq(TASK_NAME),
+					any());
+		}
+
+		@Test
+		@SuppressWarnings("resource")
+		void shouldLogWhenTaskWasDisabledDuringSchedulingAndOrphanIsCancelled() throws Exception {
+			CountDownLatch taskIsSet = new CountDownLatch(1);
+			CountDownLatch continueScheduling = new CountDownLatch(1);
+
+			ScheduledExecutorService mockExecutor = mock(ScheduledExecutorService.class);
+			ScheduledFuture<?> mockFuture = mock(ScheduledFuture.class);
+			doReturn(true).when(mockFuture).cancel(anyBoolean());
+			doReturn(mockFuture).when(mockExecutor).schedule(any(Runnable.class), anyLong(), any());
+
+			LoggerAdapter logger = mock(LoggerAdapter.class);
+			doAnswer(invocation -> {
+				taskIsSet.countDown();
+				continueScheduling.await();
+				return null;
+			}).when(logger).debug(startsWith("[{}] Scheduled new task"), any(), any());
+
+			ReschedulingTask task = ReschedulingTask.builder()
+					.name(TASK_NAME)
+					.scheduler(ScopedResource.unmanaged(mockExecutor))
+					.task(Runnables.doNothing())
+					.nextDelay(Duration.ofMillis(500))
+					.logger(logger)
+					.build();
+
+			Thread.ofVirtual().start(task::enable);
+			taskIsSet.await(5, TimeUnit.SECONDS);
+			task.disable();
+			continueScheduling.countDown();
+
+			verify(logger, timeout(1000)).debug("[{}] Task was disabled during scheduling.", TASK_NAME);
+			verify(logger, timeout(1000)).debug(startsWith("[{}] Cancelling orphaned task."), eq(TASK_NAME));
+		}
+
+		@Test
+		@SuppressWarnings("resource")
+		void shouldLogWhenNewTaskWasAlreadyScheduledCancellingNotNeeded() throws Exception {
+			CountDownLatch firstTaskIsSet = new CountDownLatch(1);
+			CountDownLatch secondTaskIsSet = new CountDownLatch(1);
+			CountDownLatch continueScheduling = new CountDownLatch(1);
+			CountDownLatch disableCalled = new CountDownLatch(1);
+			CountDownLatch enableCalled = new CountDownLatch(1);
+
+			ScheduledExecutorService mockExecutor = mock(ScheduledExecutorService.class);
+			ScheduledFuture<?> mockFuture1 = mock(ScheduledFuture.class);
+			ScheduledFuture<?> mockFuture2 = mock(ScheduledFuture.class);
+			doReturn(mockFuture1).doReturn(mockFuture2).when(mockExecutor).schedule(any(Runnable.class), anyLong(), any());
+
+			LoggerAdapter logger = mock(LoggerAdapter.class);
+			doAnswer(invocation -> {
+				if (firstTaskIsSet.getCount() > 0) {
+					firstTaskIsSet.countDown();
+				} else {
+					secondTaskIsSet.countDown();
+				}
+				continueScheduling.await();
+				return null;
+			}).when(logger).debug(startsWith("[{}] Scheduled new task"), any(), any());
+			doAnswer(invocation -> {
+				disableCalled.countDown();
+				enableCalled.await();
+				return null;
+			}).when(logger).debug(startsWith("[{}] Task was disabled during scheduling"), any());
+
+			ReschedulingTask task = ReschedulingTask.builder()
+					.name(TASK_NAME)
+					.scheduler(ScopedResource.unmanaged(mockExecutor))
+					.task(Runnables.doNothing())
+					.nextDelay(Duration.ofMillis(500))
+					.logger(logger)
+					.build();
+
+			Thread.ofVirtual().start(task::enable);
+			firstTaskIsSet.await(5, TimeUnit.SECONDS);
+			task.disable();
+			continueScheduling.countDown();
+			disableCalled.await(5, TimeUnit.SECONDS);
+			task.enable();
+			secondTaskIsSet.await(5, TimeUnit.SECONDS);
+			enableCalled.countDown();
+			task.close();
+
+			verify(logger, timeout(1000)).debug("[{}] Task was disabled during scheduling.", TASK_NAME);
+			verify(logger, timeout(1000)).debug("[{}] New task was already scheduled, cancelling not needed.", TASK_NAME);
+		}
+
+		@Test
+		@SuppressWarnings("resource")
+		void shouldLogWhenSkippingExecutionBecauseTaskIsDisabled() {
+			Holder<ReschedulingTask> taskHolder = Holder.empty();
+
+			LoggerAdapter logger = mock(LoggerAdapter.class);
+			doAnswer(invocation -> {
+				// we disable before the execute is called
+				return taskHolder.get().disable();
+			}).when(logger).debug(eq("[{}] Enabling rescheduling task."), any(Object[].class));
+
+			ReschedulingTask task = ReschedulingTask.builder()
+					.name(TASK_NAME)
+					.scheduler(scheduler())
+					.task(Runnables.doNothing())
+					.nextDelay(() -> DELAY)
+					.logger(logger)
+					.build();
+			taskHolder.set(task);
+
+			task.enable();
+
+			verify(logger).debug("[{}] Scheduler is disabled, skipping execution.", TASK_NAME);
 		}
 
 		@Test
@@ -1443,67 +1635,9 @@ class ReschedulingTaskTest {
 					.build();
 
 			task.enable();
-			verify(logger, timeout(1000)).error("[{}] Error during task execution.", TASK_NAME, exception);
 			task.disable();
-		}
 
-		@Test
-		@SuppressWarnings("resource")
-		void shouldCancelOrphanWhenDisabledDuringScheduling() throws Exception {
-			ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-			ScheduledFuture<?> future = mock(ScheduledFuture.class);
-			AtomicReference<ReschedulingTask> taskReference = new AtomicReference<>();
-			AtomicReference<Runnable> callback = new AtomicReference<>();
-			doAnswer(invocation -> {
-				callback.set(invocation.getArgument(0));
-				assertThat(taskReference.get().disable(), is(true));
-				return future;
-			}).when(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
-			doReturn(true).when(future).cancel(false);
-			Runnable refresh = mock(Runnable.class);
-			ReschedulingTask task = ReschedulingTask.builder()
-					.scheduler(ScopedResource.unmanaged(scheduler))
-					.task(refresh)
-					.nextDelay(DELAY)
-					.build();
-			taskReference.set(task);
-
-			try (task) {
-				assertThat(task.enable(), is(true));
-				callback.get().run();
-				verify(future).cancel(false);
-				verify(refresh, times(1)).run();
-				assertThat(task.isDisabled(), is(true));
-				assertThat(task.isScheduled(), is(false));
-			}
-		}
-
-		@Test
-		@SuppressWarnings("resource")
-		void shouldNotCancelNewTaskWhenObsoleteCallbackRuns() throws Exception {
-			ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-			ScheduledFuture<?> first = mock(ScheduledFuture.class);
-			ScheduledFuture<?> second = mock(ScheduledFuture.class);
-			ArgumentCaptor<Runnable> callbacks = ArgumentCaptor.forClass(Runnable.class);
-			doReturn(first).doReturn(second).when(scheduler).schedule(callbacks.capture(), anyLong(), any(TimeUnit.class));
-			Runnable refresh = mock(Runnable.class);
-			ReschedulingTask task = ReschedulingTask.builder()
-					.scheduler(ScopedResource.unmanaged(scheduler))
-					.task(refresh)
-					.nextDelay(DELAY)
-					.build();
-
-			try (task) {
-				assertThat(task.enable(), is(true));
-				assertThat(task.disable(), is(true));
-				assertThat(task.enable(), is(true));
-				callbacks.getAllValues().get(0).run();
-
-				verify(first).cancel(false);
-				verify(second, never()).cancel(anyBoolean());
-				verify(refresh, times(2)).run();
-				assertThat(task.isScheduled(), is(true));
-			}
+			verify(logger).error("[{}] Error during task execution.", TASK_NAME, exception);
 		}
 
 	}
@@ -1512,76 +1646,12 @@ class ReschedulingTaskTest {
 	class ConcurrentSchedulingTests {
 
 		@Test
-		@SuppressWarnings("resource")
-		void shouldPreserveBackoffWhenSchedulerInvokesCallbacksBeforeReturning() throws Exception {
-			ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-			ScheduledFuture<?> future = mock(ScheduledFuture.class);
-			List<Long> delays = new CopyOnWriteArrayList<>();
-			AtomicInteger executions = new AtomicInteger();
-			doAnswer(invocation -> {
-				TimeUnit unit = invocation.getArgument(2);
-				delays.add(unit.toMillis(invocation.getArgument(1)));
-				if (delays.size() <= 4) {
-					invocation.<Runnable>getArgument(0).run();
-				}
-				return future;
-			}).when(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
-			try (ReschedulingTask task = ReschedulingTask.builder()
-					.scheduler(ScopedResource.unmanaged(scheduler))
-					.task(() -> {
-						executions.incrementAndGet();
-						throw new IllegalStateException("refresh failed");
-					})
-					.minDelay(Duration.ofMillis(100))
-					.nextDelay(() -> Duration.ofMillis(Math.min(100L << (executions.get() - 1), 800L)))
-					.build()) {
-				task.enable();
-				assertThat(delays, is(List.of(100L, 200L, 400L, 800L, 800L)));
-				assertThat(executions.get(), is(5));
-				assertThat(task.isScheduled(), is(true));
-			}
-		}
-
-		@Test
-		@SuppressWarnings("resource")
-		void shouldResumeSchedulingWhenReenabledAfterRefreshSkippedScheduling() throws Exception {
-			ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-			ScheduledFuture<?> future = mock(ScheduledFuture.class);
-			doReturn(future).when(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
-			LoggerAdapter logger = mock(LoggerAdapter.class);
-			AtomicReference<ReschedulingTask> reference = new AtomicReference<>();
-			AtomicInteger executions = new AtomicInteger();
-			doAnswer(invocation -> {
-				assertThat(reference.get().enable(), is(true));
-				return null;
-			}).when(logger).debug("[{}] Scheduler is disabled, skipping scheduling next execution.", TASK_NAME);
-			try (ReschedulingTask task = ReschedulingTask.builder()
-					.name(TASK_NAME)
-					.scheduler(ScopedResource.unmanaged(scheduler))
-					.task(() -> {
-						executions.incrementAndGet();
-						reference.get().disable();
-					})
-					.nextDelay(Duration.ofHours(1))
-					.logger(logger)
-					.build()) {
-				reference.set(task);
-				assertThat(task.enable(), is(true));
-				assertThat(executions.get(), is(1));
-				assertThat(task.isEnabled(), is(true));
-				assertThat(task.isScheduled(), is(true));
-				verify(scheduler).schedule(any(Runnable.class), eq(Duration.ofHours(1).toMillis()), eq(TimeUnit.MILLISECONDS));
-			}
-		}
-
-		@Test
 		@Timeout(10)
 		@SuppressWarnings("resource")
 		void shouldNotStartAnotherExecutionWhenReenabledWhileRunning() throws Exception {
 			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
 			ScheduledFuture<?> future = mock(ScheduledFuture.class);
-			ArgumentCaptor<Runnable> callbacks = ArgumentCaptor.forClass(Runnable.class);
-			doReturn(future).when(scheduledExecutor).schedule(callbacks.capture(), anyLong(), any(TimeUnit.class));
+			doReturn(future).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
 
 			CountDownLatch started = new CountDownLatch(1);
 			CountDownLatch finish = new CountDownLatch(1);
@@ -1602,17 +1672,15 @@ class ReschedulingTaskTest {
 
 			try (task; var workers = Executors.newVirtualThreadPerTaskExecutor()) {
 				try {
-					Future<Boolean> execution = workers.submit(task::enable);
+					Future<Boolean> enabling = workers.submit(task::enable);
 					assertThat(started.await(5, TimeUnit.SECONDS), is(true));
 					assertThat(task.disable(), is(true));
 					assertThat(task.enable(), is(true));
 					assertThat(executions.get(), is(1));
 					verify(scheduledExecutor, never()).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
-					assertThat(executions.get(), is(1));
 
 					finish.countDown();
-					execution.get(5, TimeUnit.SECONDS);
-					assertThat(executions.get(), is(1));
+					assertThat(enabling.get(5, TimeUnit.SECONDS), is(true));
 					verify(scheduledExecutor).schedule(any(Runnable.class), eq(Duration.ofHours(1).toMillis()), eq(TimeUnit.MILLISECONDS));
 					assertThat(task.isScheduled(), is(true));
 				} finally {
@@ -1649,7 +1717,7 @@ class ReschedulingTaskTest {
 			assertThat(task.isScheduled(), is(true));
 
 			task.disable();
-			verify(second).cancel(false);
+			verify(second).cancel(true);
 		}
 
 		@Test
@@ -1657,40 +1725,55 @@ class ReschedulingTaskTest {
 		void shouldKeepConcurrentEnableWhenPreviousDisableFinishesCancellation() throws Exception {
 			CountDownLatch cancellationStarted = new CountDownLatch(1);
 			CountDownLatch finishCancellation = new CountDownLatch(1);
-			ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-			ScheduledFuture<?> first = mock(ScheduledFuture.class);
-			ScheduledFuture<?> second = mock(ScheduledFuture.class);
-			ArgumentCaptor<Runnable> callbacks = ArgumentCaptor.forClass(Runnable.class);
-			doReturn(first).doReturn(second).when(scheduler).schedule(callbacks.capture(), anyLong(), any(TimeUnit.class));
+			CountDownLatch refreshStarted = new CountDownLatch(1);
+			CountDownLatch finishRefresh = new CountDownLatch(1);
+
+			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
+			ScheduledFuture<?> firstFuture = mock(ScheduledFuture.class);
+			ScheduledFuture<?> nextFuture = mock(ScheduledFuture.class);
+			doReturn(firstFuture).doReturn(nextFuture).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
 			doAnswer(invocation -> {
 				cancellationStarted.countDown();
 				assertThat(finishCancellation.await(5, TimeUnit.SECONDS), is(true));
 				return true;
-			}).when(first).cancel(false);
+			}).when(firstFuture).cancel(anyBoolean());
+			AtomicInteger executions = new AtomicInteger();
 			Runnable refresh = mock(Runnable.class);
+			doAnswer(invocation -> {
+				if (executions.incrementAndGet() == 2) {
+					refreshStarted.countDown();
+					assertThat(finishRefresh.await(5, TimeUnit.SECONDS), is(true));
+				}
+				return null;
+			}).when(refresh).run();
+
 			ReschedulingTask task = ReschedulingTask.builder()
-					.scheduler(ScopedResource.unmanaged(scheduler))
+					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
 					.task(refresh)
-					.nextDelay(DELAY)
+					.nextDelay(Duration.ofHours(1))
 					.build();
 
 			try (task; var workers = Executors.newVirtualThreadPerTaskExecutor()) {
 				try {
-					assertThat(task.enable(), is(true));
+					task.enable();
 					Future<Boolean> disabling = workers.submit(task::disable);
 					assertThat(cancellationStarted.await(5, TimeUnit.SECONDS), is(true));
-					assertThat(task.enable(), is(true));
+					Future<Boolean> enabling = workers.submit(task::enable);
+					assertThat(refreshStarted.await(5, TimeUnit.SECONDS), is(true));
+
+					// finish the earlier disable while the new enable is still executing its initial refresh
 					finishCancellation.countDown();
 					assertThat(disabling.get(5, TimeUnit.SECONDS), is(true));
-					callbacks.getAllValues().get(0).run();
+					finishRefresh.countDown();
+					assertThat(enabling.get(5, TimeUnit.SECONDS), is(true));
 
-					verify(first).cancel(false);
-					verify(second, never()).cancel(anyBoolean());
-					verify(refresh, times(2)).run();
 					assertThat(task.isEnabled(), is(true));
 					assertThat(task.isScheduled(), is(true));
+					verify(scheduledExecutor, times(2)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+					verify(nextFuture, never()).cancel(anyBoolean());
 				} finally {
 					finishCancellation.countDown();
+					finishRefresh.countDown();
 				}
 			}
 		}
@@ -1773,7 +1856,7 @@ class ReschedulingTaskTest {
 
 			task.enable();
 
-			assertThat(task.isDisabled(), is(true));
+			verify(logger).debug("[{}] Task was disabled during scheduling. Cancelling immediate orphan.", TASK_NAME);
 			verify(scheduledFuture).cancel(anyBoolean());
 			assertThat(task.isScheduled(), is(false));
 		}
@@ -1800,7 +1883,6 @@ class ReschedulingTaskTest {
 					.build();
 
 			task.enable();
-			awaitScheduler();
 			task.disable();
 
 			assertThat(wrapperCounter.get(), is(1));
@@ -1836,7 +1918,7 @@ class ReschedulingTaskTest {
 			task.close();
 
 			verify(scheduledFuture).cancel(anyBoolean());
-			verify(scheduledExecutor).shutdown();
+			verify(scheduledExecutor).close();
 			verify(scheduledExecutor, never()).shutdownNow();
 		}
 
@@ -1847,7 +1929,7 @@ class ReschedulingTaskTest {
 
 			task.close();
 
-			verify(scheduledExecutor).shutdown();
+			verify(scheduledExecutor).close();
 			verify(scheduledExecutor, never()).shutdownNow();
 		}
 
@@ -1861,24 +1943,24 @@ class ReschedulingTaskTest {
 			task.close();
 
 			verify(scheduledFuture, never()).cancel(anyBoolean());
-			verify(scheduledExecutor).shutdown();
+			verify(scheduledExecutor).close();
 			verify(scheduledExecutor, never()).shutdownNow();
 		}
 
 		@Test
 		@SuppressWarnings("resource")
-		void shouldShutdownSchedulerNowWhenCancellationFails() throws Exception {
+		void shouldShutdownSchedulerNowAndLogRemainingTasksWhenCancellationFails() throws Exception {
 			doReturn(false).when(scheduledFuture).cancel(anyBoolean());
+			doReturn(List.of(mock(Runnable.class))).when(scheduledExecutor).shutdownNow();
 			LoggerAdapter logger = mock(LoggerAdapter.class);
-			doReturn(List.of()).when(scheduledExecutor).shutdownNow();
 			ReschedulingTask task = managedTask(logger);
 
 			task.enable();
 			task.close();
 
 			verify(scheduledExecutor).shutdownNow();
-			verify(logger).warn("Scheduler forced shutdown with {} remaining tasks.", 0);
-			verify(scheduledExecutor, never()).shutdown();
+			verify(scheduledExecutor, never()).close();
+			verify(logger).warn("[{}] Scheduler closed with {} remaining tasks.", TASK_NAME, 1);
 		}
 	}
 

@@ -13,11 +13,14 @@
 package org.morphix.lang.thread;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import org.morphix.async.Futures;
@@ -34,22 +37,76 @@ import org.morphix.reflection.Constructors;
  * A reusable component that allows a task to reschedule itself based on a dynamic delay. The task will execute a
  * provided {@link Runnable} and then reschedule itself using a delay supplied by a {@link Supplier}.
  * <p>
- * The task can be enabled or disabled, and delegates scheduling and cancellation to {@link SequentialTaskScheduler} to
- * ensure that only one instance of the task is scheduled at any time. The scheduling is done after the current task
- * execution finishes, so if the task takes longer than the delay, it will not cause overlapping executions.
+ * The task can be enabled or disabled, and it will manage its own scheduling and cancellation to ensure that only one
+ * instance of the task is scheduled at any time. The scheduling is done after the current task execution finishes, so
+ * if the task takes longer than the delay, it will not cause overlapping executions.
  * <p>
- * Enabling runs the initial refresh on the calling thread before returning when no refresh is already running.
- * Disabling stops future executions and cancels any waiting task. Re-enabling during a refresh never overlaps
- * executions. Closing releases managed resources.
+ * Enabling the task will start the task execution on the same thread that called {@link #enable()} and rescheduling
+ * will be done on a separate thread managed by the provided {@link ScheduledExecutorService}. If a refresh is already
+ * running, enabling permits it to reschedule rather than starting another refresh. Disabling it will stop any future
+ * executions and cancel any currently scheduled task. The task also provides a close method to clean up resources when
+ * it is no longer needed.
  * <p>
  * Whether the task is enabled and whether a scheduler future is still pending are separate concerns. The task may be
- * enabled with no pending future while a refresh is running.
+ * enabled with no pending future while the initial refresh runs on the thread that called {@link #enable()}, or after a
+ * scheduled run has finished and the tracked future reference has been cleared.
  * <p>
  * Useful for token refreshers, cache refreshers, heart-beat mechanisms, etc.
  *
  * @author Radu Sebastian LAZIN
  */
 public class ReschedulingTask implements AutoCloseable {
+
+	/**
+	 * Lifecycle states. A closed task cannot be enabled again.
+	 *
+	 * @author Radu Sebastian LAZIN
+	 */
+	private enum State {
+
+		/**
+		 * The task is inactive and can be enabled.
+		 */
+		DISABLED,
+
+		/**
+		 * The task is active and can execute and reschedule itself. Does not imply a pending scheduled future.
+		 */
+		ENABLED,
+
+		/**
+		 * The task is enabled and a refresh owns execution.
+		 */
+		ENABLED_RUNNING,
+
+		/**
+		 * The task is disabled, but its refresh has not finished yet.
+		 */
+		DISABLED_RUNNING,
+
+		/**
+		 * The task is permanently inactive and cannot be enabled again.
+		 */
+		CLOSED;
+
+		/**
+		 * Returns whether this state allows execution or rescheduling.
+		 *
+		 * @return true if enabled, false otherwise
+		 */
+		boolean isEnabled() {
+			return ENABLED == this || ENABLED_RUNNING == this;
+		}
+
+		/**
+		 * Returns whether this state is disabled or closed.
+		 *
+		 * @return true if not enabled, false otherwise
+		 */
+		boolean isDisabled() {
+			return !isEnabled();
+		}
+	}
 
 	/**
 	 * Name space class for default values. Other defaults which are not constants:
@@ -164,9 +221,14 @@ public class ReschedulingTask implements AutoCloseable {
 	private final Duration terminationTimeout;
 
 	/**
-	 * Owns task lifecycle, scheduling and execution.
+	 * Atomic lifecycle state. Only enabled tasks execute or reschedule themselves, and closing is permanent.
 	 */
-	private final SequentialTaskScheduler taskScheduler;
+	private final AtomicReference<State> state = new AtomicReference<>(State.DISABLED);
+
+	/**
+	 * Atomic reference to the currently scheduled task. This allows for safe cancellation and rescheduling across threads.
+	 */
+	private final AtomicReference<ScheduledFuture<?>> scheduledTask = new AtomicReference<>();
 
 	/**
 	 * Constructor with builder.
@@ -190,13 +252,9 @@ public class ReschedulingTask implements AutoCloseable {
 		this.taskCancelRetry = Nullables.nonNullOrDefault(builder.taskCancelRetry, Retry::noRetry);
 		this.interruptOnCancel = builder.interruptOnCancel;
 		this.terminationTimeout = Nullables.nonNullOrDefault(builder.terminationTimeout, () -> Default.TERMINATION_TIMEOUT);
-		this.taskScheduler = SequentialTaskScheduler.builder()
-				.scheduler(scheduler)
-				.taskCancelRetry(taskCancelRetry)
-				.interruptOnCancel(interruptOnCancel)
-				.terminationTimeout(terminationTimeout)
-				.logger(logger)
-				.build();
+		if (terminationTimeout.isNegative()) {
+			throw new IllegalArgumentException("terminationTimeout must be greater than or equal to zero");
+		}
 	}
 
 	/**
@@ -218,19 +276,87 @@ public class ReschedulingTask implements AutoCloseable {
 	}
 
 	/**
-	 * Permanently closes the task and releases managed resources.
+	 * Permanently closes the task, ensuring that any scheduled executions are cancelled and resources are released.
+	 * <p>
+	 * Note: the scheduled task (future) and the scheduler will only be closed if the scheduler is managed by this instance.
 	 *
 	 * @throws Exception if an error occurs during closing
 	 */
 	@Override
 	public void close() throws Exception {
-		taskScheduler.close();
+		state.set(State.CLOSED);
+		boolean cancelled = cancelScheduledTask();
+		scheduler.closeIfManaged(() -> closeRefreshScheduler(cancelled));
 	}
 
 	/**
-	 * Executes the refresh task and schedules its next execution.
+	 * Closes the refresh scheduler by attempting to cancel any currently scheduled task. If cancellation fails, it forces a
+	 * shutdown of the scheduler and logs remaining tasks count.
+	 *
+	 * @param cancelled whether the scheduled task was successfully cancelled
+	 */
+	@SuppressWarnings("resource")
+	private void closeRefreshScheduler(final boolean cancelled) throws InterruptedException {
+		ScheduledExecutorService executor = scheduler.unwrap();
+		if (cancelled) {
+			executor.close();
+		} else {
+			List<Runnable> remaining = executor.shutdownNow();
+			logger.warn("[{}] Scheduler closed with {} remaining tasks.", name, remaining.size());
+			long timeoutMillis = terminationTimeout.toMillis();
+			if (timeoutMillis > 0) {
+				executor.awaitTermination(timeoutMillis, TimeUnit.MILLISECONDS);
+			}
+		}
+	}
+
+	/**
+	 * Attempts to cancel the currently scheduled task, if any. It uses the provided retry strategy to handle cancellation
+	 * failures. If there is no task to cancel or if the task is already done, it returns true. Otherwise, it returns the
+	 * result of the cancellation attempt.
+	 *
+	 * @return true if the task was successfully cancelled or there was no task to cancel, false if cancellation failed
+	 */
+	private boolean cancelScheduledTask() {
+		ScheduledFuture<?> taskToCancel = scheduledTask.getAndSet(null);
+		if (null != taskToCancel) {
+			return cancel(taskToCancel);
+		}
+		return true;
+	}
+
+	/**
+	 * Attempts to cancel the given scheduled task if it is not null and not already done. Uses the provided retry strategy
+	 * to handle transient cancellation failures.
+	 *
+	 * @param task the task to cancel
+	 * @return true if the task was successfully cancelled or was already done, false if cancellation failed
+	 */
+	private boolean cancel(final ScheduledFuture<?> task) {
+		logger.debug("[{}] Called cancel scheduled task: {}.", name, debugInfo(task));
+		if (isDone(task)) {
+			return true;
+		}
+		logger.debug("[{}] Attempting to cancel scheduled task: {}.", name, debugInfo(task));
+		return taskCancelRetry.until(() -> task.cancel(interruptOnCancel), Boolean::booleanValue);
+	}
+
+	/**
+	 * Executes the refresh task and schedules the next execution. If the task is disabled, it will skip execution and
+	 * rescheduling.
 	 */
 	private void execute() {
+		State previous = state.compareAndExchange(State.ENABLED, State.ENABLED_RUNNING);
+		if (State.ENABLED != previous) {
+			logger.debug(switch (previous) {
+				case CLOSED -> "[{}] Scheduler is closed, skipping execution.";
+				case ENABLED_RUNNING -> "[{}] Task is already running, skipping execution.";
+				case DISABLED_RUNNING -> "[{}] Scheduler is disabled and task is still running, skipping execution.";
+				default -> "[{}] Scheduler is disabled, skipping execution.";
+			}, name);
+			return;
+		}
+		ScheduledFuture<?> tracked = scheduledTask.get();
 		try {
 			if (ExecutionWrapper.EMPTY != executionWrapper) {
 				executionWrapper.execute(refreshTask);
@@ -240,13 +366,25 @@ public class ReschedulingTask implements AutoCloseable {
 		} catch (Exception e) {
 			logger.error("[{}] Error during task execution.", name, e);
 		} finally {
-			scheduleNext();
+			// the refresh has finished, even though its scheduler future is not done yet
+			scheduledTask.compareAndSet(tracked, null);
+			State previousState = state.getAndUpdate(current -> switch (current) {
+				case ENABLED_RUNNING -> State.ENABLED;
+				case DISABLED_RUNNING -> State.DISABLED;
+				default -> current;
+			});
+			if (State.ENABLED_RUNNING == previousState) {
+				scheduleNext();
+			} else {
+				logger.debug("[{}] Scheduler is disabled, skipping scheduling next execution.", name);
+			}
 		}
 	}
 
 	/**
-	 * Schedules the next execution using the configured dynamic delay.
+	 * Schedules the next execution based on the delay provided by the {@link #nextDelaySupplier}.
 	 */
+	@SuppressWarnings("resource")
 	private void scheduleNext() {
 		if (isDisabled()) {
 			logger.debug("[{}] Scheduler is disabled, skipping scheduling next execution.", name);
@@ -254,29 +392,72 @@ public class ReschedulingTask implements AutoCloseable {
 		}
 		Duration delay = Comparables.max(nextDelaySupplier.get(), minDelay);
 		logger.debug("[{}] Scheduling next execution in {}ms.", name, delay.toMillis());
-		taskScheduler.schedule(this::execute, delay);
+		ScheduledExecutorService executor = scheduler.unwrap();
+		ScheduledFuture<?> newTask = executor.schedule(this::execute, delay.toMillis(), TimeUnit.MILLISECONDS);
+		if (isEnabled()) {
+			logger.debug("[{}] Scheduled new task: {}.", name, debugInfo(newTask));
+			ScheduledFuture<?> previous = scheduledTask.getAndSet(newTask);
+			if (null != previous && previous != newTask) {
+				logger.debug("[{}] Replacing previously scheduled task with a new one: cancelling {}.", name, debugInfo(previous));
+				cancel(previous);
+			}
+			if (isDisabled()) {
+				logger.debug("[{}] Task was disabled during scheduling.", name);
+				if (scheduledTask.compareAndSet(newTask, null)) {
+					logger.debug("[{}] Cancelling orphaned task.", name);
+					cancel(newTask);
+				} else {
+					logger.debug("[{}] New task was already scheduled, cancelling not needed.", name);
+				}
+			}
+		} else {
+			logger.debug("[{}] Task was disabled during scheduling. Cancelling immediate orphan.", name);
+			cancel(newTask);
+		}
 	}
 
 	/**
-	 * Starts the self-rescheduling task if not already enabled. The initial refresh runs synchronously on the calling
-	 * thread when idle. If a previous refresh is still running, it resumes scheduling without overlapping executions.
+	 * Starts the self-rescheduling task (if not already running).
 	 *
-	 * @return true if newly enabled
+	 * @return true if the task was started, false if it was already enabled
 	 * @throws IllegalStateException if the task has been closed
 	 */
 	public boolean enable() {
+		State previous = state.getAndUpdate(current -> switch (current) {
+			case DISABLED -> State.ENABLED;
+			case DISABLED_RUNNING -> State.ENABLED_RUNNING;
+			default -> current;
+		});
+		if (State.CLOSED == previous) {
+			throw new IllegalStateException("Cannot enable a closed rescheduling task");
+		}
+		if (previous.isEnabled()) {
+			return false;
+		}
 		logger.debug("[{}] Enabling rescheduling task.", name);
-		return taskScheduler.enable(this::execute, this::scheduleNext);
+		if (State.DISABLED == previous) {
+			execute();
+		}
+		return true;
 	}
 
 	/**
-	 * Stops the self-rescheduling task.
+	 * Stops the self-rescheduling task (if running).
 	 *
-	 * @return true if newly disabled
+	 * @return true if the task was disabled, false if it was already disabled
 	 */
 	public boolean disable() {
+		State previous = state.getAndUpdate(current -> switch (current) {
+			case ENABLED -> State.DISABLED;
+			case ENABLED_RUNNING -> State.DISABLED_RUNNING;
+			default -> current;
+		});
+		if (previous.isDisabled()) {
+			return false;
+		}
 		logger.debug("[{}] Disabling rescheduling task.", name);
-		return taskScheduler.disable();
+		cancelScheduledTask();
+		return true;
 	}
 
 	/**
@@ -299,7 +480,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if enabled, false if disabled
 	 */
 	public boolean isEnabled() {
-		return taskScheduler.isEnabled();
+		return state.get().isEnabled();
 	}
 
 	/**
@@ -317,11 +498,11 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if a task is scheduled and not done, false otherwise
 	 */
 	public boolean isScheduled() {
-		return taskScheduler.isScheduled();
+		return isNotDone(scheduledTask.get());
 	}
 
 	/**
-	 * Returns true if there is no pending scheduled execution (no waiting scheduler future).
+	 * Returns true if there is no pending scheduled execution ({@link #scheduledTask} is null or already done).
 	 *
 	 * @return true if not scheduled, false if a future is still pending
 	 * @see #isScheduled()
