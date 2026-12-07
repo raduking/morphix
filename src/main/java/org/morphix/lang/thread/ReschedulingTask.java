@@ -67,27 +67,48 @@ public class ReschedulingTask implements AutoCloseable {
 		/**
 		 * The task is inactive and can be enabled.
 		 */
-		DISABLED,
+		DISABLED(false, false),
 
 		/**
 		 * The task is active and can execute and reschedule itself. Does not imply a pending scheduled future.
 		 */
-		ENABLED,
+		ENABLED(true, false),
 
 		/**
 		 * The task is enabled and a refresh owns execution.
 		 */
-		ENABLED_RUNNING,
+		ENABLED_RUNNING(true, true),
 
 		/**
 		 * The task is disabled, but its refresh has not finished yet.
 		 */
-		DISABLED_RUNNING,
+		DISABLED_RUNNING(false, true),
 
 		/**
 		 * The task is permanently inactive and cannot be enabled again.
 		 */
-		CLOSED;
+		CLOSED(false, false);
+
+		/**
+		 * Whether this state allows execution or rescheduling.
+		 */
+		private final boolean enabled;
+
+		/**
+		 * Whether a refresh owns execution.
+		 */
+		private final boolean running;
+
+		/**
+		 * Constructor.
+		 *
+		 * @param enabled whether execution is enabled
+		 * @param running whether a refresh owns execution
+		 */
+		State(final boolean enabled, final boolean running) {
+			this.enabled = enabled;
+			this.running = running;
+		}
 
 		/**
 		 * Returns whether this state allows execution or rescheduling.
@@ -95,7 +116,7 @@ public class ReschedulingTask implements AutoCloseable {
 		 * @return true if enabled, false otherwise
 		 */
 		boolean isEnabled() {
-			return ENABLED == this || ENABLED_RUNNING == this;
+			return enabled;
 		}
 
 		/**
@@ -105,6 +126,42 @@ public class ReschedulingTask implements AutoCloseable {
 		 */
 		boolean isDisabled() {
 			return !isEnabled();
+		}
+
+		/**
+		 * Returns the enabled state, preserving execution ownership and terminal closure.
+		 *
+		 * @return the resulting state
+		 */
+		State enable() {
+			if (CLOSED == this) {
+				return this;
+			}
+			return running ? ENABLED_RUNNING : ENABLED;
+		}
+
+		/**
+		 * Returns the disabled state, preserving execution ownership and terminal closure.
+		 *
+		 * @return the resulting state
+		 */
+		State disable() {
+			if (CLOSED == this) {
+				return this;
+			}
+			return running ? DISABLED_RUNNING : DISABLED;
+		}
+
+		/**
+		 * Releases execution ownership, preserving the enabled or disabled lifecycle.
+		 *
+		 * @return the resulting state
+		 */
+		State finish() {
+			if (!running) {
+				return this;
+			}
+			return enabled ? ENABLED : DISABLED;
 		}
 	}
 
@@ -368,11 +425,7 @@ public class ReschedulingTask implements AutoCloseable {
 		} finally {
 			// the refresh has finished, even though its scheduler future is not done yet
 			scheduledTask.compareAndSet(tracked, null);
-			State previousState = state.getAndUpdate(current -> switch (current) {
-				case ENABLED_RUNNING -> State.ENABLED;
-				case DISABLED_RUNNING -> State.DISABLED;
-				default -> current;
-			});
+			State previousState = state.getAndUpdate(State::finish);
 			if (State.ENABLED_RUNNING == previousState) {
 				scheduleNext();
 			} else {
@@ -423,11 +476,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @throws IllegalStateException if the task has been closed
 	 */
 	public boolean enable() {
-		State previous = state.getAndUpdate(current -> switch (current) {
-			case DISABLED -> State.ENABLED;
-			case DISABLED_RUNNING -> State.ENABLED_RUNNING;
-			default -> current;
-		});
+		State previous = state.getAndUpdate(State::enable);
 		if (State.CLOSED == previous) {
 			throw new IllegalStateException("Cannot enable a closed rescheduling task");
 		}
@@ -447,11 +496,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if the task was disabled, false if it was already disabled
 	 */
 	public boolean disable() {
-		State previous = state.getAndUpdate(current -> switch (current) {
-			case ENABLED -> State.DISABLED;
-			case ENABLED_RUNNING -> State.DISABLED_RUNNING;
-			default -> current;
-		});
+		State previous = state.getAndUpdate(State::disable);
 		if (previous.isDisabled()) {
 			return false;
 		}
