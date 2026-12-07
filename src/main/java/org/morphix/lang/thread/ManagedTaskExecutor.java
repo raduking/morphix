@@ -533,7 +533,8 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 				if (canceled) {
 					executor.shutdown();
 				} else {
-					int count = executor.shutdownNow().size();
+					var remaining = executor.shutdownNow();
+					int count = null == remaining ? 0 : remaining.size();
 					remainingTasks.accept(count);
 					if (!terminationTimeout.isZero() && !locked(() -> runningThread == Thread.currentThread())) {
 						executor.awaitTermination(terminationTimeout.toMillis(), TimeUnit.MILLISECONDS);
