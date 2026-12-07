@@ -434,6 +434,24 @@ class ReschedulingTaskTest {
 
 		@Test
 		@SuppressWarnings("resource")
+		void shouldCompleteInitialRefreshOnCallingThreadBeforeReturning() throws Exception {
+			ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+			ScheduledFuture<?> future = mock(ScheduledFuture.class);
+			doReturn(future).when(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+			AtomicReference<Thread> refreshThread = new AtomicReference<>();
+			try (ReschedulingTask task = ReschedulingTask.builder()
+					.scheduler(ScopedResource.unmanaged(scheduler))
+					.task(() -> refreshThread.set(Thread.currentThread()))
+					.nextDelay(Duration.ofHours(1))
+					.build()) {
+				assertThat(task.enable(), is(true));
+				assertThat(refreshThread.get(), is(sameInstance(Thread.currentThread())));
+				verify(scheduler).schedule(any(Runnable.class), eq(Duration.ofHours(1).toNanos()), eq(TimeUnit.NANOSECONDS));
+			}
+		}
+
+		@Test
+		@SuppressWarnings("resource")
 		void shouldEnableTaskAndExecuteAtLeastOnce() throws InterruptedException {
 			CountDownLatch latch = new CountDownLatch(1);
 
@@ -670,7 +688,7 @@ class ReschedulingTaskTest {
 			assertThat(task.disable(), is(true));
 			callback.getValue().run();
 
-			verify(refresh, never()).run();
+			verify(refresh, times(1)).run();
 			assertThat(task.isScheduled(), is(false));
 		}
 	}
@@ -713,7 +731,7 @@ class ReschedulingTaskTest {
 			assertThat(task.isEnabled(), is(false));
 			assertThat(task.isDisabled(), is(true));
 			assertThat(task.isScheduled(), is(false));
-			verify(refreshTask, never()).run();
+			verify(refreshTask, times(initiallyEnabled ? 1 : 0)).run();
 			verify(scheduledExecutor, times(initiallyEnabled ? 1 : 0))
 					.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
 		}
@@ -1108,8 +1126,8 @@ class ReschedulingTaskTest {
 			task.close();
 			executor.close();
 
-			// All executions, including the first, are scheduled.
-			assertThat(scheduledFutures.size(), is(executionCount));
+			// The initial execution runs on the caller; subsequent executions are scheduled.
+			assertThat(scheduledFutures.size(), is(executionCount - 1));
 
 			// Running callbacks have already consumed their futures; disabling must not cancel them.
 			for (ScheduledFuture<?> future : scheduledFutures) {
@@ -1142,7 +1160,7 @@ class ReschedulingTaskTest {
 				callback.getValue().run();
 
 				verify(future).cancel(false);
-				verify(refresh, never()).run();
+				verify(refresh, times(1)).run();
 				assertThat(task.isScheduled(), is(false));
 			}
 		}
@@ -1181,7 +1199,7 @@ class ReschedulingTaskTest {
 
 					verify(first).cancel(false);
 					verify(second, never()).cancel(anyBoolean());
-					verify(refresh, never()).run();
+					verify(refresh, times(2)).run();
 					assertThat(task.isEnabled(), is(true));
 					assertThat(task.isScheduled(), is(true));
 				} finally {
@@ -1362,7 +1380,7 @@ class ReschedulingTaskTest {
 			task.enable();
 			callback.getValue().run();
 
-			verify(logger).debug("[{}] Scheduling next execution in {}ms.", TASK_NAME, Duration.ofSeconds(5).toMillis());
+			verify(logger, times(2)).debug("[{}] Scheduling next execution in {}ms.", TASK_NAME, Duration.ofSeconds(5).toMillis());
 
 		}
 
@@ -1386,7 +1404,7 @@ class ReschedulingTaskTest {
 			task.disable();
 			callback.getValue().run();
 
-			verify(refresh, never()).run();
+			verify(refresh, times(1)).run();
 			verify(logger).debug("[{}] Disabling rescheduling task.", task.getName());
 		}
 
@@ -1454,7 +1472,7 @@ class ReschedulingTaskTest {
 				assertThat(task.enable(), is(true));
 				callback.get().run();
 				verify(future).cancel(false);
-				verify(refresh, never()).run();
+				verify(refresh, times(1)).run();
 				assertThat(task.isDisabled(), is(true));
 				assertThat(task.isScheduled(), is(false));
 			}
@@ -1483,7 +1501,7 @@ class ReschedulingTaskTest {
 
 				verify(first).cancel(false);
 				verify(second, never()).cancel(anyBoolean());
-				verify(refresh, never()).run();
+				verify(refresh, times(2)).run();
 				assertThat(task.isScheduled(), is(true));
 			}
 		}
@@ -1492,6 +1510,38 @@ class ReschedulingTaskTest {
 
 	@Nested
 	class ConcurrentSchedulingTests {
+
+		@Test
+		@SuppressWarnings("resource")
+		void shouldResumeSchedulingWhenReenabledAfterRefreshSkippedScheduling() throws Exception {
+			ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+			ScheduledFuture<?> future = mock(ScheduledFuture.class);
+			doReturn(future).when(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+			LoggerAdapter logger = mock(LoggerAdapter.class);
+			AtomicReference<ReschedulingTask> reference = new AtomicReference<>();
+			AtomicInteger executions = new AtomicInteger();
+			doAnswer(invocation -> {
+				assertThat(reference.get().enable(), is(true));
+				return null;
+			}).when(logger).debug("[{}] Scheduler is disabled, skipping scheduling next execution.", TASK_NAME);
+			try (ReschedulingTask task = ReschedulingTask.builder()
+					.name(TASK_NAME)
+					.scheduler(ScopedResource.unmanaged(scheduler))
+					.task(() -> {
+						executions.incrementAndGet();
+						reference.get().disable();
+					})
+					.nextDelay(Duration.ofHours(1))
+					.logger(logger)
+					.build()) {
+				reference.set(task);
+				assertThat(task.enable(), is(true));
+				assertThat(executions.get(), is(1));
+				assertThat(task.isEnabled(), is(true));
+				assertThat(task.isScheduled(), is(true));
+				verify(scheduler).schedule(any(Runnable.class), eq(Duration.ofHours(1).toNanos()), eq(TimeUnit.NANOSECONDS));
+			}
+		}
 
 		@Test
 		@Timeout(10)
@@ -1521,14 +1571,12 @@ class ReschedulingTaskTest {
 
 			try (task; var workers = Executors.newVirtualThreadPerTaskExecutor()) {
 				try {
-					assertThat(task.enable(), is(true));
-					Future<?> execution = workers.submit(callbacks.getValue());
+					Future<Boolean> execution = workers.submit(task::enable);
 					assertThat(started.await(5, TimeUnit.SECONDS), is(true));
 					assertThat(task.disable(), is(true));
 					assertThat(task.enable(), is(true));
 					assertThat(executions.get(), is(1));
-					verify(scheduledExecutor, times(2)).schedule(any(Runnable.class), eq(0L), eq(TimeUnit.NANOSECONDS));
-					callbacks.getValue().run();
+					verify(scheduledExecutor, never()).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
 					assertThat(executions.get(), is(1));
 
 					finish.countDown();
@@ -1607,7 +1655,7 @@ class ReschedulingTaskTest {
 
 					verify(first).cancel(false);
 					verify(second, never()).cancel(anyBoolean());
-					verify(refresh, never()).run();
+					verify(refresh, times(2)).run();
 					assertThat(task.isEnabled(), is(true));
 					assertThat(task.isScheduled(), is(true));
 				} finally {

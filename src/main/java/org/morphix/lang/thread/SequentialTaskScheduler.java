@@ -36,10 +36,10 @@ import org.morphix.reflection.Constructors;
  * An executor starts disabled. Closing is permanent. Disabling or closing does not release ownership of a running task:
  * ownership is released only when the task returns or throws.
  * <p>
- * All submissions are executed by the supplied scheduler. The scheduler retains only the latest waiting task, which
- * executes when its delay has elapsed and the running task has completed. Disabling, closing or a task failure discards
- * pending work. Interruption on disable or close is optional and cooperative. The executor does not clear a thread's
- * interrupted status.
+ * Public task submissions are executed by the supplied scheduler. The scheduler retains only the latest waiting task,
+ * which executes when its delay has elapsed and the running task has completed. Disabling, closing or a task failure
+ * discards pending work. Interruption on disable or close is optional and cooperative. The executor does not clear a
+ * thread's interrupted status.
  *
  * @author Radu Sebastian LAZIN
  */
@@ -192,31 +192,29 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 	}
 
 	/**
-	 * Enables execution and schedules the initial task with zero delay.
+	 * Enables execution and atomically claims the initial task on the calling thread when idle. If an earlier activation is
+	 * still running, retains a continuation to run after it finishes. Its normal next submission may replace the
+	 * continuation.
 	 *
-	 * @param task the initial task
+	 * @param initialTask the task to execute when idle
+	 * @param continuation the task to execute when the previous owner releases execution
 	 * @return true if newly enabled
 	 */
-	boolean enable(final Runnable task) {
-		Objects.requireNonNull(task, "task must not be null");
-		Runnable afterEnable = locked(() -> {
+	boolean enable(final Runnable initialTask, final Runnable continuation) {
+		Objects.requireNonNull(initialTask, "initialTask must not be null");
+		Objects.requireNonNull(continuation, "continuation must not be null");
+		Runnable execution = locked(() -> {
 			if (!unsafeEnable()) {
 				return null;
 			}
-			long version = scheduleVersion;
-			try {
-				return unsafeSchedule(task, Duration.ZERO);
-			} catch (Throwable t) { // NOSONAR prevent leaving the executor enabled on task failure
-				if (scheduleVersion == version) {
-					state = State.DISABLED;
-				}
-				throw t;
-			}
+			nextTask = null == runningThread ? initialTask : continuation;
+			Runnable current = unsafeStartNextTask();
+			return () -> runTasks(current);
 		});
-		if (null == afterEnable) {
+		if (null == execution) {
 			return false;
 		}
-		afterEnable.run();
+		execution.run();
 		return true;
 	}
 

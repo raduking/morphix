@@ -38,7 +38,7 @@ import org.morphix.reflection.Constructors;
  * ensure that only one instance of the task is scheduled at any time. The scheduling is done after the current task
  * execution finishes, so if the task takes longer than the delay, it will not cause overlapping executions.
  * <p>
- * Enabling submits the initial execution to the scheduler with zero delay and returns without waiting for the refresh.
+ * Enabling runs the initial refresh on the calling thread before returning when no refresh is already running.
  * Disabling stops future executions and cancels any waiting task. Re-enabling during a refresh never overlaps
  * executions. Closing releases managed resources.
  * <p>
@@ -258,14 +258,15 @@ public class ReschedulingTask implements AutoCloseable {
 	}
 
 	/**
-	 * Starts the self-rescheduling task if not already enabled.
+	 * Starts the self-rescheduling task if not already enabled. The initial refresh runs synchronously on the calling
+	 * thread when idle. If a previous refresh is still running, it resumes scheduling without overlapping executions.
 	 *
 	 * @return true if newly enabled
 	 * @throws IllegalStateException if the task has been closed
 	 */
 	public boolean enable() {
 		logger.debug("[{}] Enabling rescheduling task.", name);
-		return taskScheduler.enable(this::execute);
+		return taskScheduler.enable(this::execute, this::scheduleNext);
 	}
 
 	/**
