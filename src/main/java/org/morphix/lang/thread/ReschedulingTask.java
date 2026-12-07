@@ -106,6 +106,45 @@ public class ReschedulingTask implements AutoCloseable {
 		boolean isDisabled() {
 			return !isEnabled();
 		}
+
+		/**
+		 * Returns the enabled state, preserving execution ownership and terminal closure.
+		 *
+		 * @return the resulting state
+		 */
+		State enable() {
+			return switch (this) {
+				case DISABLED -> ENABLED;
+				case DISABLED_RUNNING -> ENABLED_RUNNING;
+				default -> this;
+			};
+		}
+
+		/**
+		 * Returns the disabled state, preserving execution ownership and terminal closure.
+		 *
+		 * @return the resulting state
+		 */
+		State disable() {
+			return switch (this) {
+				case ENABLED -> DISABLED;
+				case ENABLED_RUNNING -> DISABLED_RUNNING;
+				default -> this;
+			};
+		}
+
+		/**
+		 * Releases execution ownership, preserving the enabled or disabled lifecycle.
+		 *
+		 * @return the resulting state
+		 */
+		State finish() {
+			return switch (this) {
+				case ENABLED_RUNNING -> ENABLED;
+				case DISABLED_RUNNING -> DISABLED;
+				default -> this;
+			};
+		}
 	}
 
 	/**
@@ -348,12 +387,7 @@ public class ReschedulingTask implements AutoCloseable {
 	private void execute() {
 		State previous = state.compareAndExchange(State.ENABLED, State.ENABLED_RUNNING);
 		if (State.ENABLED != previous) {
-			logger.debug(switch (previous) {
-				case CLOSED -> "[{}] Scheduler is closed, skipping execution.";
-				case ENABLED_RUNNING -> "[{}] Task is already running, skipping execution.";
-				case DISABLED_RUNNING -> "[{}] Scheduler is disabled and task is still running, skipping execution.";
-				default -> "[{}] Scheduler is disabled, skipping execution.";
-			}, name);
+			logger.debug(skipExecutionMessage(previous), name);
 			return;
 		}
 		ScheduledFuture<?> tracked = scheduledTask.get();
@@ -368,17 +402,28 @@ public class ReschedulingTask implements AutoCloseable {
 		} finally {
 			// the refresh has finished, even though its scheduler future is not done yet
 			scheduledTask.compareAndSet(tracked, null);
-			State previousState = state.getAndUpdate(current -> switch (current) {
-				case ENABLED_RUNNING -> State.ENABLED;
-				case DISABLED_RUNNING -> State.DISABLED;
-				default -> current;
-			});
+			State previousState = state.getAndUpdate(State::finish);
 			if (State.ENABLED_RUNNING == previousState) {
 				scheduleNext();
 			} else {
 				logger.debug("[{}] Scheduler is disabled, skipping scheduling next execution.", name);
 			}
 		}
+	}
+
+	/**
+	 * Returns a message indicating why the execution was skipped based on the previous state of the task.
+	 *
+	 * @param previous the previous state of the task
+	 * @return a message indicating why the execution was skipped
+	 */
+	private static String skipExecutionMessage(final State previous) {
+		return switch (previous) {
+			case CLOSED -> "[{}] Scheduler is closed, skipping execution.";
+			case ENABLED_RUNNING -> "[{}] Task is already running, skipping execution.";
+			case DISABLED_RUNNING -> "[{}] Scheduler is disabled and task is still running, skipping execution.";
+			default -> "[{}] Scheduler is disabled, skipping execution.";
+		};
 	}
 
 	/**
@@ -423,11 +468,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @throws IllegalStateException if the task has been closed
 	 */
 	public boolean enable() {
-		State previous = state.getAndUpdate(current -> switch (current) {
-			case DISABLED -> State.ENABLED;
-			case DISABLED_RUNNING -> State.ENABLED_RUNNING;
-			default -> current;
-		});
+		State previous = state.getAndUpdate(State::enable);
 		if (State.CLOSED == previous) {
 			throw new IllegalStateException("Cannot enable a closed rescheduling task");
 		}
@@ -447,11 +488,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if the task was disabled, false if it was already disabled
 	 */
 	public boolean disable() {
-		State previous = state.getAndUpdate(current -> switch (current) {
-			case ENABLED -> State.DISABLED;
-			case ENABLED_RUNNING -> State.DISABLED_RUNNING;
-			default -> current;
-		});
+		State previous = state.getAndUpdate(State::disable);
 		if (previous.isDisabled()) {
 			return false;
 		}
