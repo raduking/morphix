@@ -239,7 +239,8 @@ public class ManagedTaskExecutor implements AutoCloseable {
 				throw new IllegalStateException("No scheduler configured");
 			}
 			long version = scheduleVersion + 1;
-			ScheduledFuture<?> future = scheduler.unwrap().schedule(() -> executeScheduled(version), delay.toNanos(), TimeUnit.NANOSECONDS);
+			ScheduledFuture<?> future = scheduler.unwrap()
+					.schedule(() -> execute(version), delay.toNanos(), TimeUnit.NANOSECONDS);
 			ScheduledFuture<?> previous = detachScheduledTask();
 			scheduleVersion = version;
 			scheduledTask = future;
@@ -258,7 +259,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 *
 	 * @param version scheduled submission identity
 	 */
-	private void executeScheduled(final long version) {
+	private void execute(final long version) {
 		Runnable task = atomic(() -> {
 			if (version != scheduleVersion || null == scheduledTask) {
 				return null;
