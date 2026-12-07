@@ -39,8 +39,8 @@ import org.morphix.reflection.Constructors;
  * execution finishes, so if the task takes longer than the delay, it will not cause overlapping executions.
  * <p>
  * Enabling submits the initial execution to the scheduler with zero delay and returns without waiting for the refresh.
- * Disabling stops future executions and cancels any waiting task. Re-enabling during a refresh never overlaps executions.
- * Closing releases managed resources.
+ * Disabling stops future executions and cancels any waiting task. Re-enabling during a refresh never overlaps
+ * executions. Closing releases managed resources.
  * <p>
  * Whether the task is enabled and whether a scheduler future is still pending are separate concerns. The task may be
  * enabled with no pending future while a refresh is running.

@@ -30,12 +30,12 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -78,6 +78,7 @@ class SequentialTaskSchedulerTest {
 	}
 
 	@Test
+	@SuppressWarnings("resource")
 	void shouldExecuteAsynchronouslyOnSchedulerThread() throws Exception {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
 				SequentialTaskScheduler executor = SequentialTaskScheduler.builder()
@@ -151,8 +152,8 @@ class SequentialTaskSchedulerTest {
 			try {
 				Future<Boolean> first = workers.submit(() -> {
 					assertThat(executor.tryExecute(() -> {
-					started.countDown();
-					await(finish);
+						started.countDown();
+						await(finish);
 					}), is(true));
 					scheduler.runNext();
 					return true;
@@ -194,8 +195,8 @@ class SequentialTaskSchedulerTest {
 			try {
 				Future<Boolean> first = workers.submit(() -> {
 					assertThat(executor.tryExecute(() -> {
-					started.countDown();
-					await(finish);
+						started.countDown();
+						await(finish);
 					}), is(true));
 					scheduler.runNext();
 					return true;
@@ -406,7 +407,6 @@ class SequentialTaskSchedulerTest {
 
 	@Test
 	@Timeout(10)
-	@SuppressWarnings("resource")
 	void shouldRetainDelayedTaskUntilRunningTaskFinishes() {
 		ManualScheduler scheduler = new ManualScheduler();
 		try (SequentialTaskScheduler executor = scheduler.builder().build()) {
@@ -530,14 +530,14 @@ class SequentialTaskSchedulerTest {
 			try {
 				Future<Boolean> execution = workers.submit(() -> {
 					assertThat(executor.tryExecute(() -> {
-					started.countDown();
-					try {
-						finish.await();
-					} catch (InterruptedException e) {
-						interrupted.countDown();
-						await(finish);
-						Thread.currentThread().interrupt();
-					}
+						started.countDown();
+						try {
+							finish.await();
+						} catch (InterruptedException e) {
+							interrupted.countDown();
+							await(finish);
+							Thread.currentThread().interrupt();
+						}
 					}), is(true));
 					scheduler.runNext();
 					return true;
@@ -799,7 +799,9 @@ class SequentialTaskSchedulerTest {
 
 	@Test
 	void shouldRequireScheduler() {
-		assertThrows(NullPointerException.class, () -> SequentialTaskScheduler.builder().build());
+		SequentialTaskScheduler.Builder builder = SequentialTaskScheduler.builder();
+
+		assertThrows(NullPointerException.class, builder::build);
 	}
 
 	/**

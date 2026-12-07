@@ -34,9 +34,9 @@ import org.morphix.reflection.Constructors;
  * An executor starts disabled. Closing is permanent. Disabling or closing does not release ownership of a running task:
  * ownership is released only when the task returns or throws.
  * <p>
- * All submissions are executed by the supplied scheduler. The scheduler retains only the latest waiting task, which executes
- * when its delay has elapsed and the running task has completed. Disabling, closing or a task failure discards pending
- * work. Interruption on disable or close is optional and cooperative. The executor does not clear a thread's
+ * All submissions are executed by the supplied scheduler. The scheduler retains only the latest waiting task, which
+ * executes when its delay has elapsed and the running task has completed. Disabling, closing or a task failure discards
+ * pending work. Interruption on disable or close is optional and cooperative. The executor does not clear a thread's
  * interrupted status.
  *
  * @author Radu Sebastian LAZIN
@@ -282,7 +282,7 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 		long version = scheduleVersion + 1;
 		ScheduledFuture<?> future = scheduler.unwrap()
 				.schedule(() -> execute(version), delay.toNanos(), TimeUnit.NANOSECONDS);
-		if (State.ENABLED != state || scheduleVersion + 1 != version) {
+		if (scheduleVersion + 1 != version) {
 			return () -> cancel(future);
 		}
 		ScheduledFuture<?> previous = detachScheduledTask();
@@ -521,7 +521,7 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 	 * @param canceled whether the scheduled task was successfully canceled
 	 */
 	@SuppressWarnings("resource")
-	private void closeRefreshScheduler(final boolean canceled) throws InterruptedException {
+	private void shutdownScheduler(final boolean canceled) throws InterruptedException {
 		ScheduledExecutorService executor = scheduler.unwrap();
 		if (canceled) {
 			executor.shutdown();
