@@ -13,6 +13,7 @@
 package org.morphix.lang.thread;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
@@ -24,6 +25,7 @@ import java.util.concurrent.locks.ReentrantLock;
 
 import org.morphix.async.Futures;
 import org.morphix.lang.Nullables;
+import org.morphix.lang.function.LoggerAdapter;
 import org.morphix.lang.resource.ScopedResource;
 import org.morphix.lang.retry.Retry;
 import org.morphix.reflection.Constructors;
@@ -105,6 +107,11 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 	private final Duration terminationTimeout;
 
 	/**
+	 * Logger for scheduler lifecycle events.
+	 */
+	private final LoggerAdapter logger;
+
+	/**
 	 * Guards lifecycle and execution ownership. Never held while running a task.
 	 */
 	private final ReentrantLock lock = new ReentrantLock();
@@ -144,6 +151,7 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 		this.interruptOnCancel = builder.interruptOnCancel;
 		this.taskCancelRetry = Nullables.nonNullOrDefault(builder.taskCancelRetry, Retry::noRetry);
 		this.terminationTimeout = builder.terminationTimeout;
+		this.logger = Nullables.nonNullOrDefault(builder.logger, LoggerAdapter::none);
 	}
 
 	/**
@@ -542,11 +550,23 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 		if (canceled) {
 			executor.shutdown();
 		} else {
-			executor.shutdownNow();
-			if (!terminationTimeout.isZero() && !locked(() -> Threads.isCurrent(runningThread)).booleanValue()) {
-				executor.awaitTermination(terminationTimeout.toMillis(), TimeUnit.MILLISECONDS);
+			List<Runnable> remaining = executor.shutdownNow();
+			logger.warn("Scheduler forced shutdown with {} remaining tasks.", remaining.size());
+
+			long timeoutMillis = terminationTimeout.toMillis();
+			if (timeoutMillis > 0 && !isRunningOnCurrentThread()) {
+				executor.awaitTermination(timeoutMillis, TimeUnit.MILLISECONDS);
 			}
 		}
+	}
+
+	/**
+	 * Returns whether the current thread owns task execution.
+	 *
+	 * @return true if the current thread is running a task
+	 */
+	private boolean isRunningOnCurrentThread() {
+		return locked(() -> Threads.isCurrent(runningThread));
 	}
 
 	/**
@@ -570,6 +590,11 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 		 * Optional wait after forced scheduler shutdown. Optional, defaults to zero (do not wait).
 		 */
 		private Duration terminationTimeout = Duration.ZERO;
+
+		/**
+		 * Optional logger, defaults to a no-op logger.
+		 */
+		private LoggerAdapter logger;
 
 		/**
 		 * Whether to interrupt the running task on disable or close. Optional, defaults to false.
@@ -626,6 +651,17 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 				throw new IllegalArgumentException("terminationTimeout must be greater than or equal to zero");
 			}
 			this.terminationTimeout = timeout;
+			return this;
+		}
+
+		/**
+		 * Sets the logger for scheduler lifecycle events.
+		 *
+		 * @param logger the logger, optional, defaults to a no-op logger
+		 * @return this builder for chaining
+		 */
+		public Builder logger(final LoggerAdapter logger) {
+			this.logger = logger;
 			return this;
 		}
 

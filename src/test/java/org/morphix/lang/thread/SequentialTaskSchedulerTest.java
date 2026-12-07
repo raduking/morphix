@@ -24,6 +24,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
@@ -40,6 +41,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.mockito.ArgumentCaptor;
+import org.morphix.lang.function.LoggerAdapter;
 import org.morphix.lang.function.Runnables;
 import org.morphix.lang.resource.ScopedResource;
 import org.morphix.lang.retry.Retry;
@@ -667,10 +669,13 @@ class SequentialTaskSchedulerTest {
 	void shouldForceShutdownManagedSchedulerWhenCancellationFails() {
 		ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
 		ScheduledFuture<?> future = mock(ScheduledFuture.class);
+		LoggerAdapter logger = mock(LoggerAdapter.class);
+		when(scheduler.shutdownNow()).thenReturn(List.of(Runnables.doNothing()));
 		when(scheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> future);
 
 		try (SequentialTaskScheduler executor = SequentialTaskScheduler.builder()
 				.scheduler(ScopedResource.managed(scheduler))
+				.logger(logger)
 				.taskCancelRetry(Retry.of(WaitCounter.of(3, Duration.ZERO)))
 				.build()) {
 			executor.enable();
@@ -680,6 +685,7 @@ class SequentialTaskSchedulerTest {
 
 			verify(future, times(3)).cancel(false);
 			verify(scheduler).shutdownNow();
+			verify(logger).warn("Scheduler forced shutdown with {} remaining tasks.", 1);
 			verify(scheduler, never()).shutdown();
 			assertThat(executor.isClosed(), is(true));
 			assertThat(executor.isNotScheduled(), is(true));

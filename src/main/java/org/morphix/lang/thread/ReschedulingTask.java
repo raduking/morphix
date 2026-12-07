@@ -195,6 +195,7 @@ public class ReschedulingTask implements AutoCloseable {
 				.taskCancelRetry(taskCancelRetry)
 				.interruptOnCancel(interruptOnCancel)
 				.terminationTimeout(terminationTimeout)
+				.logger(logger)
 				.build();
 	}
 
