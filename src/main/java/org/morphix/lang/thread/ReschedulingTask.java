@@ -67,48 +67,27 @@ public class ReschedulingTask implements AutoCloseable {
 		/**
 		 * The task is inactive and can be enabled.
 		 */
-		DISABLED(false, false),
+		DISABLED,
 
 		/**
 		 * The task is active and can execute and reschedule itself. Does not imply a pending scheduled future.
 		 */
-		ENABLED(true, false),
+		ENABLED,
 
 		/**
 		 * The task is enabled and a refresh owns execution.
 		 */
-		ENABLED_RUNNING(true, true),
+		ENABLED_RUNNING,
 
 		/**
 		 * The task is disabled, but its refresh has not finished yet.
 		 */
-		DISABLED_RUNNING(false, true),
+		DISABLED_RUNNING,
 
 		/**
 		 * The task is permanently inactive and cannot be enabled again.
 		 */
-		CLOSED(false, false);
-
-		/**
-		 * Whether this state allows execution or rescheduling.
-		 */
-		private final boolean enabled;
-
-		/**
-		 * Whether a refresh owns execution.
-		 */
-		private final boolean running;
-
-		/**
-		 * Constructor.
-		 *
-		 * @param enabled whether execution is enabled
-		 * @param running whether a refresh owns execution
-		 */
-		State(final boolean enabled, final boolean running) {
-			this.enabled = enabled;
-			this.running = running;
-		}
+		CLOSED;
 
 		/**
 		 * Returns whether this state allows execution or rescheduling.
@@ -116,7 +95,7 @@ public class ReschedulingTask implements AutoCloseable {
 		 * @return true if enabled, false otherwise
 		 */
 		boolean isEnabled() {
-			return enabled;
+			return ENABLED == this || ENABLED_RUNNING == this;
 		}
 
 		/**
@@ -134,10 +113,11 @@ public class ReschedulingTask implements AutoCloseable {
 		 * @return the resulting state
 		 */
 		State enable() {
-			if (CLOSED == this) {
-				return this;
-			}
-			return running ? ENABLED_RUNNING : ENABLED;
+			return switch (this) {
+				case DISABLED -> ENABLED;
+				case DISABLED_RUNNING -> ENABLED_RUNNING;
+				default -> this;
+			};
 		}
 
 		/**
@@ -146,10 +126,11 @@ public class ReschedulingTask implements AutoCloseable {
 		 * @return the resulting state
 		 */
 		State disable() {
-			if (CLOSED == this) {
-				return this;
-			}
-			return running ? DISABLED_RUNNING : DISABLED;
+			return switch (this) {
+				case ENABLED -> DISABLED;
+				case ENABLED_RUNNING -> DISABLED_RUNNING;
+				default -> this;
+			};
 		}
 
 		/**
@@ -158,10 +139,11 @@ public class ReschedulingTask implements AutoCloseable {
 		 * @return the resulting state
 		 */
 		State finish() {
-			if (!running) {
-				return this;
-			}
-			return enabled ? ENABLED : DISABLED;
+			return switch (this) {
+				case ENABLED_RUNNING -> ENABLED;
+				case DISABLED_RUNNING -> DISABLED;
+				default -> this;
+			};
 		}
 	}
 
