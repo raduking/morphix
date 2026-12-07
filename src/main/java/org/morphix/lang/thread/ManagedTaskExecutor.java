@@ -162,16 +162,54 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 * @throws IllegalStateException if closed
 	 */
 	public boolean enable() {
-		return locked(() -> {
-			if (State.CLOSED == state) {
-				throw new IllegalStateException("Cannot enable a closed managed task executor");
+		return locked(this::enableLocked);
+	}
+
+	/**
+	 * Enables execution while holding the lock.
+	 *
+	 * @return true if newly enabled
+	 */
+	private boolean enableLocked() {
+		if (State.CLOSED == state) {
+			throw new IllegalStateException("Cannot enable a closed managed task executor");
+		}
+		if (State.ENABLED == state) {
+			return false;
+		}
+		state = State.ENABLED;
+		return true;
+	}
+
+	/**
+	 * Enables execution and schedules the initial task with zero delay.
+	 * The task runs on the scheduler, not on the enabling thread.
+	 *
+	 * @param task the initial task
+	 * @return true if newly enabled
+	 * @throws IllegalStateException if closed or no scheduler was supplied
+	 */
+	boolean enableAndSchedule(final Runnable task) {
+		Objects.requireNonNull(task, "task must not be null");
+		Runnable afterSchedule = locked(() -> {
+			if (!enableLocked()) {
+				return null;
 			}
-			if (State.ENABLED == state) {
-				return false;
+			long version = scheduleVersion;
+			try {
+				return scheduleLocked(task, Duration.ZERO);
+			} catch (RuntimeException | Error e) {
+				if (State.ENABLED == state && version == scheduleVersion) {
+					state = State.DISABLED;
+				}
+				throw e;
 			}
-			state = State.ENABLED;
-			return true;
 		});
+		if (null == afterSchedule) {
+			return false;
+		}
+		afterSchedule.run();
+		return true;
 	}
 
 	/**
@@ -187,7 +225,7 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 		Objects.requireNonNull(initialTask, "initialTask must not be null");
 		Objects.requireNonNull(continuation, "continuation must not be null");
 		Runnable execution = locked(() -> {
-			if (!enable()) {
+			if (!enableLocked()) {
 				return null;
 			}
 			nextTask = null == runningThread ? initialTask : continuation;
@@ -278,38 +316,47 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 * @return true if accepted, false if disabled or closed
 	 * @throws IllegalStateException if no scheduler was supplied
 	 */
-	@SuppressWarnings("resource")
 	public boolean schedule(final Runnable task, final Duration delay) {
 		Objects.requireNonNull(task, "task must not be null");
 		Objects.requireNonNull(delay, "delay must not be null");
-		Runnable afterSchedule = locked(() -> {
-			if (State.ENABLED != state) {
-				return null;
-			}
-			if (null == scheduler) {
-				throw new IllegalStateException("No scheduler configured");
-			}
-			long version = scheduleVersion + 1;
-			ScheduledFuture<?> future = scheduler.unwrap()
-					.schedule(() -> execute(version), delay.toNanos(), TimeUnit.NANOSECONDS);
-			if (State.ENABLED != state || scheduleVersion + 1 != version) {
-				return () -> cancel(future);
-			}
-			ScheduledFuture<?> previous = detachScheduledTask();
-			scheduleVersion = version;
-			scheduledTask = future;
-			nextTask = task;
-			return () -> {
-				if (previous != future) {
-					cancel(previous);
-				}
-			};
-		});
+		Runnable afterSchedule = locked(() -> scheduleLocked(task, delay));
 		if (null == afterSchedule) {
 			return false;
 		}
 		afterSchedule.run();
 		return true;
+	}
+
+	/**
+	 * Schedules a task while holding the lock and returns its deferred cancellation action.
+	 *
+	 * @param task the task to execute
+	 * @param delay delay measured from submission
+	 * @return cancellation action, or null if execution is disabled
+	 */
+	@SuppressWarnings("resource")
+	private Runnable scheduleLocked(final Runnable task, final Duration delay) {
+		if (State.ENABLED != state) {
+			return null;
+		}
+		if (null == scheduler) {
+			throw new IllegalStateException("No scheduler configured");
+		}
+		long version = scheduleVersion + 1;
+		ScheduledFuture<?> future = scheduler.unwrap()
+				.schedule(() -> execute(version), delay.toNanos(), TimeUnit.NANOSECONDS);
+		if (State.ENABLED != state || scheduleVersion + 1 != version) {
+			return () -> cancel(future);
+		}
+		ScheduledFuture<?> previous = detachScheduledTask();
+		scheduleVersion = version;
+		scheduledTask = future;
+		nextTask = task;
+		return () -> {
+			if (previous != future) {
+				cancel(previous);
+			}
+		};
 	}
 
 	/**
