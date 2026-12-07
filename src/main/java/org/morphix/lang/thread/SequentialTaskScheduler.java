@@ -99,17 +99,10 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 	 */
 	private final Retry taskCancelRetry;
 
+	/**
+	 * Optional wait after forced scheduler shutdown.
+	 */
 	private final Duration terminationTimeout;
-
-	/**
-	 * The future of the next task, while its delay has not been processed, guarded by {@link #lock}.
-	 */
-	private ScheduledFuture<?> scheduledTask;
-
-	/**
-	 * Identifies the current scheduled submission, guarded by {@link #lock}.
-	 */
-	private long scheduleVersion;
 
 	/**
 	 * Guards lifecycle and execution ownership. Never held while running a task.
@@ -122,14 +115,24 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 	private State state = State.DISABLED;
 
 	/**
-	 * The thread owning execution, guarded by {@link #lock}.
+	 * The future of the next task, while its delay has not been processed, guarded by {@link #lock}.
 	 */
-	private Thread runningThread;
+	private ScheduledFuture<?> scheduledTask;
+
+	/**
+	 * Identifies the current scheduled submission, guarded by {@link #lock}.
+	 */
+	private long scheduleVersion;
 
 	/**
 	 * The next sequential task to execute, guarded by {@link #lock}.
 	 */
 	private Runnable nextTask;
+
+	/**
+	 * The thread owning execution, guarded by {@link #lock}.
+	 */
+	private Thread runningThread;
 
 	/**
 	 * Constructor with builder.
@@ -222,7 +225,7 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 			state = State.DISABLED;
 			nextTask = null;
 			ScheduledFuture<?> previous = unsafeDetachScheduledTask();
-			interruptRunningTask();
+			unsafeInterruptRunningTask();
 			return () -> cancel(previous);
 		});
 		if (null == afterDisable) {
@@ -405,7 +408,7 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 	/**
 	 * Requests interruption without releasing execution ownership. Called while holding the lock.
 	 */
-	private void interruptRunningTask() {
+	private void unsafeInterruptRunningTask() {
 		if (interruptOnCancel && null != runningThread) {
 			runningThread.interrupt();
 		}
@@ -497,7 +500,7 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 			state = State.CLOSED;
 			nextTask = null;
 			ScheduledFuture<?> previous = unsafeDetachScheduledTask();
-			interruptRunningTask();
+			unsafeInterruptRunningTask();
 			return () -> {
 				boolean canceled = false;
 				try {
