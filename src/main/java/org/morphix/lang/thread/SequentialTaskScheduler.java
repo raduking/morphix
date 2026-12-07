@@ -196,7 +196,7 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 			try {
 				return unsafeSchedule(task, Duration.ZERO);
 			} catch (Throwable t) { // NOSONAR prevent leaving the executor enabled on task failure
-				if (State.ENABLED == state && scheduleVersion == version) {
+				if (scheduleVersion == version) {
 					state = State.DISABLED;
 				}
 				throw t;
@@ -221,7 +221,7 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 			}
 			state = State.DISABLED;
 			nextTask = null;
-			ScheduledFuture<?> previous = detachScheduledTask();
+			ScheduledFuture<?> previous = unsafeDetachScheduledTask();
 			interruptRunningTask();
 			return () -> cancel(previous);
 		});
@@ -277,7 +277,8 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 	}
 
 	/**
-	 * Publishes the next task under the lock, returning cancellation work to run outside it.
+	 * Publishes the next task under the lock, returning cancellation work to run outside it. This method is not thread safe
+	 * and should be always be called while holding the lock.
 	 *
 	 * @param task the task to execute
 	 * @param delay delay measured from submission
@@ -294,7 +295,7 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 		if (scheduleVersion + 1 != version) {
 			return () -> cancel(future);
 		}
-		ScheduledFuture<?> previous = detachScheduledTask();
+		ScheduledFuture<?> previous = unsafeDetachScheduledTask();
 		scheduleVersion = version;
 		scheduledTask = future;
 		nextTask = task;
@@ -316,17 +317,18 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 				return null;
 			}
 			scheduledTask = null;
-			return startNextTask();
+			return unsafeStartNextTask();
 		});
 		runTasks(task);
 	}
 
 	/**
-	 * Claims the next eligible task. Called while holding the lock.
+	 * Claims the next eligible task. Called while holding the lock. The task is not run under the lock, allowing other
+	 * threads to schedule new tasks while it executes.
 	 *
 	 * @return the task to run, or null
 	 */
-	private Runnable startNextTask() {
+	private Runnable unsafeStartNextTask() {
 		if (null != runningThread || null != scheduledTask || null == nextTask) {
 			return null;
 		}
@@ -364,24 +366,26 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 		if (completed) {
 			return locked(() -> {
 				runningThread = null;
-				return startNextTask();
+				return unsafeStartNextTask();
 			});
 		}
 		ScheduledFuture<?> previous = locked(() -> {
 			runningThread = null;
 			nextTask = null;
-			return detachScheduledTask();
+			return unsafeDetachScheduledTask();
 		});
 		cancel(previous);
 		return null;
 	}
 
 	/**
-	 * Detaches the waiting future. Called while holding the lock.
+	 * Detaches the waiting future. This method is not thread safe and should be always be called while holding the lock.
+	 * <p>
+	 * This method does not cancel the future, allowing cancellation to be retried outside the lock.
 	 *
 	 * @return the previous scheduled future, or null
 	 */
-	private ScheduledFuture<?> detachScheduledTask() {
+	private ScheduledFuture<?> unsafeDetachScheduledTask() {
 		ScheduledFuture<?> previous = scheduledTask;
 		++scheduleVersion;
 		scheduledTask = null;
@@ -492,7 +496,7 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 			}
 			state = State.CLOSED;
 			nextTask = null;
-			ScheduledFuture<?> previous = detachScheduledTask();
+			ScheduledFuture<?> previous = unsafeDetachScheduledTask();
 			interruptRunningTask();
 			return () -> {
 				boolean canceled = false;
