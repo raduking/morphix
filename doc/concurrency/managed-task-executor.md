@@ -35,7 +35,7 @@ stateDiagram-v2
     ENABLED --> CLOSED: close
 ```
 
-The executor starts disabled. Closing is terminal. Enabling a closed executor throws IllegalStateException. Submissions while disabled or closed return false. A true return means accepted, not guaranteed to execute: a waiting task may subsequently be replaced or discarded.
+The executor starts disabled. Closing is terminal. Enabling a closed executor throws IllegalStateException. The class implements the standard Java `Executor` interface. `execute(Runnable)` throws `RejectedExecutionException` if disabled or closed; `tryExecute(Runnable)` returns false instead. Delayed submissions through `schedule(Runnable, Duration)` also return false if disabled or closed. A true return means accepted, not guaranteed to execute: a waiting task may subsequently be replaced or discarded. The replacement policy also applies to the standard `Executor` method, so clients that require every submitted task to run (for example, independent `CompletableFuture` operations) should use a different executor.
 
 ## Sequential execution
 
@@ -84,7 +84,7 @@ private ScheduledFuture<?> scheduledTask;
 private long scheduleVersion;
 ```
 
-The lock guards all mutable state. A non-null runningThread identifies the execution owner and is also used to request interruption. A non-null scheduledTask indicates that the next task's scheduler callback has not yet been processed. The scheduleVersion distinguishes obsolete callbacks from the current submission.
+The lock guards all mutable state. `ManagedTaskExecutor` implements `Lockable` and inherits its `locked()` methods for protected state transitions. A non-null runningThread identifies the execution owner and is also used to request interruption. A non-null scheduledTask indicates that the next task's scheduler callback has not yet been processed. The scheduleVersion distinguishes obsolete callbacks from the current submission.
 
 User task bodies and cancellation retries run outside the lock. The lock is non-fair; admission order is not guaranteed. A task already claimed for execution may enter its body after disable or close.
 
@@ -102,6 +102,6 @@ Shutdown does not wait for termination, allowing a scheduled task to close its o
 
 ## Verification
 
-Tests cover lifecycle, sequential ownership, immediate and delayed replacement, obsolete callbacks, exceptions, interruption, cancellation retries, managed and unmanaged scheduler shutdown, and self-close.
+Tests cover the standard `Executor` contract, lifecycle, sequential ownership, immediate and delayed replacement, obsolete callbacks, exceptions, interruption, cancellation retries, managed and unmanaged scheduler shutdown, and self-close.
 
 The next step is migration of ReschedulingTask; it is intentionally outside this change.
