@@ -56,22 +56,22 @@ sequenceDiagram
     A->>E: finish C: release ownership
 ```
 
-Pending tasks run on the thread that owns execution, using an iterative loop rather than recursion. On normal completion, ownership transfers atomically to the next eligible task. On failure, waiting work is discarded and ownership is released. Exceptions are captured by the scheduler's future; submission does not wait for execution.
+Pending tasks run on the thread that owns execution, using an iterative loop rather than recursion. On normal completion, ownership transfers atomically to the next eligible task. On failure, waiting work is discarded and ownership is released. Exceptions from normal scheduled execution are captured by the scheduler's future. Synchronous initialization and inline callbacks may propagate exceptions to the caller.
 
 ## Delayed execution
 
-The delay is measured from submission. When the scheduler callback fires, the task becomes eligible. If another task owns execution, the eligible task waits until that execution completes. Replacing a delayed task invalidates its old callback, even when cancellation fails.
+The delay is measured from submission in milliseconds. When the scheduler callback fires, the task becomes eligible. If another task owns execution, the eligible task waits until that execution completes. Replacing a delayed task invalidates its old callback, even when cancellation fails. A callback invoked inline before the scheduling call returns is recorded and executed only after publication and release of the lock.
 
 ```mermaid
 sequenceDiagram
     participant B as Submitting thread
     participant E as SequentialTaskScheduler
     participant S as Scheduler
-    B->>E: schedule A (version 1)
-    B->>E: schedule B (version 2)
-    S->>E: callback version 1
+    B->>E: schedule A
+    B->>E: schedule B
+    S->>E: callback A
     E-->>S: ignore obsolete callback
-    S->>E: callback version 2
+    S->>E: callback B
     E->>E: make B eligible
 ```
 
@@ -83,10 +83,10 @@ private State state = State.DISABLED;
 private Thread runningThread;
 private Runnable nextTask;
 private ScheduledFuture<?> scheduledTask;
-private long scheduleVersion;
+private Submission submission;
 ```
 
-The lock guards all mutable state. `SequentialTaskScheduler` implements `Lockable` and inherits its `locked()` methods for protected state transitions. A non-null runningThread identifies the execution owner and is also used to request interruption. A non-null scheduledTask indicates that the next task's scheduler callback has not yet been processed. The scheduleVersion distinguishes obsolete callbacks from the current submission.
+The lock guards all mutable state. `SequentialTaskScheduler` implements `Lockable` and inherits its `locked()` methods for protected state transitions. A non-null runningThread identifies the execution owner and is also used to request interruption. A non-null scheduledTask indicates that the next task's scheduler callback has not yet been processed. The `submission` reference identifies the current scheduling operation by object identity. Its publication and early-callback flags belong to that operation, not to the scheduler globally. Rejected replacements restore the previous identity; obsolete callbacks cannot match a later submission.
 
 User task bodies and cancellation retries run outside the lock. The lock is non-fair; admission order is not guaranteed. A task already claimed for execution may enter its body after disable or close.
 
@@ -106,4 +106,4 @@ Shutdown does not wait for termination by default. An optional timeout applies t
 
 Tests cover the standard `Executor` contract, lifecycle, sequential ownership, immediate and delayed replacement, obsolete callbacks, exceptions, interruption, cancellation retries, managed and unmanaged scheduler shutdown, and self-close.
 
-`ReschedulingTask.enable()` schedules the initial refresh with zero delay and returns without waiting for it. Re-enabling during a running refresh does not overlap executions; its normal next refresh can supersede the waiting initial submission.
+`ReschedulingTask.enable()` runs the initial refresh synchronously on the calling thread when idle. Re-enabling during a running refresh does not overlap executions; a continuation resumes scheduling if the running refresh did not schedule its normal successor.

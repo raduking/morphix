@@ -63,7 +63,7 @@ class SequentialTaskSchedulerTest {
 		ScheduledFuture<?> future = mock(ScheduledFuture.class);
 		ArgumentCaptor<Runnable> callbacks = ArgumentCaptor.forClass(Runnable.class);
 		when(scheduler.schedule(callbacks.capture(), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
-			if (callbacks.getAllValues().size() > 1) {
+			if (callbacks.getAllValues().size() == 2) {
 				throw new RejectedExecutionException("replacement rejected");
 			}
 			return future;
@@ -77,10 +77,18 @@ class SequentialTaskSchedulerTest {
 			executor.schedule(original, Duration.ofSeconds(1));
 			Duration oneSecond = Duration.ofSeconds(1);
 			assertThrows(RejectedExecutionException.class, () -> executor.schedule(replacement, oneSecond));
+			callbacks.getAllValues().get(1).run();
+			verify(original, never()).run();
 			callbacks.getAllValues().getFirst().run();
 			verify(original).run();
 			verify(replacement, never()).run();
 			assertThat(executor.isScheduled(), is(false));
+
+			assertThat(executor.schedule(replacement, oneSecond), is(true));
+			callbacks.getAllValues().get(1).run();
+			verify(replacement, never()).run();
+			callbacks.getAllValues().get(2).run();
+			verify(replacement).run();
 		}
 	}
 
