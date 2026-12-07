@@ -17,8 +17,8 @@ import java.util.Objects;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.Supplier;
 
 import org.morphix.async.Futures;
 import org.morphix.lang.Nullables;
@@ -39,7 +39,7 @@ import org.morphix.reflection.Constructors;
  *
  * @author Radu Sebastian LAZIN
  */
-public class ManagedTaskExecutor implements AutoCloseable {
+public class ManagedTaskExecutor implements Lockable, AutoCloseable {
 
 	/**
 	 * Executor lifecycle.
@@ -154,7 +154,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @throws IllegalStateException if closed
 	 */
 	public boolean enable() {
-		return atomic(() -> {
+		return locked(() -> {
 			if (State.CLOSED == state) {
 				throw new IllegalStateException("Cannot enable a closed managed task executor");
 			}
@@ -172,7 +172,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if newly disabled
 	 */
 	public boolean disable() {
-		Runnable afterDisable = atomic(() -> {
+		Runnable afterDisable = locked(() -> {
 			if (State.ENABLED != state) {
 				return null;
 			}
@@ -197,7 +197,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 */
 	public boolean execute(final Runnable task) {
 		Objects.requireNonNull(task, "task must not be null");
-		Runnable execution = atomic(() -> {
+		Runnable execution = locked(() -> {
 			if (State.ENABLED != state) {
 				return null;
 			}
@@ -231,7 +231,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	public boolean schedule(final Runnable task, final Duration delay) {
 		Objects.requireNonNull(task, "task must not be null");
 		Objects.requireNonNull(delay, "delay must not be null");
-		Runnable afterSchedule = atomic(() -> {
+		Runnable afterSchedule = locked(() -> {
 			if (State.ENABLED != state) {
 				return null;
 			}
@@ -260,7 +260,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @param version scheduled submission identity
 	 */
 	private void execute(final long version) {
-		Runnable task = atomic(() -> {
+		Runnable task = locked(() -> {
 			if (version != scheduleVersion || null == scheduledTask) {
 				return null;
 			}
@@ -311,12 +311,12 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 */
 	private Runnable finishExecution(final boolean completed) {
 		if (completed) {
-			return atomic(() -> {
+			return locked(() -> {
 				runningThread = null;
 				return startNextTask();
 			});
 		}
-		ScheduledFuture<?> previous = atomic(() -> {
+		ScheduledFuture<?> previous = locked(() -> {
 			runningThread = null;
 			nextTask = null;
 			return detachScheduledTask();
@@ -361,7 +361,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if a scheduled task is waiting
 	 */
 	public boolean isScheduled() {
-		return atomic(() -> Futures.isNotDone(scheduledTask));
+		return locked(() -> Futures.isNotDone(scheduledTask));
 	}
 
 	/**
@@ -379,7 +379,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if a task is pending
 	 */
 	public boolean isPending() {
-		return atomic(() -> null != nextTask && null == scheduledTask);
+		return locked(() -> null != nextTask && null == scheduledTask);
 	}
 
 	/**
@@ -388,7 +388,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if enabled
 	 */
 	public boolean isEnabled() {
-		return atomic(() -> State.ENABLED == state);
+		return locked(() -> State.ENABLED == state);
 	}
 
 	/**
@@ -406,7 +406,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if running
 	 */
 	public boolean isRunning() {
-		return atomic(() -> null != runningThread);
+		return locked(() -> null != runningThread);
 	}
 
 	/**
@@ -415,27 +415,15 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 * @return true if closed
 	 */
 	public boolean isClosed() {
-		return atomic(() -> State.CLOSED == state);
+		return locked(() -> State.CLOSED == state);
 	}
 
 	/**
-	 * Executes a supplier while holding the executor lock.
-	 *
-	 * @param <T> the result type
-	 * @param supplier the supplier to execute
-	 * @return the supplier result
+	 * @see Lockable#lock()
 	 */
-	<T> T atomic(final Supplier<T> supplier) {
-		return Synchronized.with(lock, supplier);
-	}
-
-	/**
-	 * Executes a runnable while holding the executor lock.
-	 *
-	 * @param runnable the runnable to execute
-	 */
-	void atomic(final Runnable runnable) {
-		Synchronized.with(lock, runnable);
+	@Override
+	public Lock lock() {
+		return this.lock;
 	}
 
 	/**
@@ -446,7 +434,7 @@ public class ManagedTaskExecutor implements AutoCloseable {
 	 */
 	@Override
 	public void close() {
-		Runnable afterClose = atomic(() -> {
+		Runnable afterClose = locked(() -> {
 			if (State.CLOSED == state) {
 				return null;
 			}
