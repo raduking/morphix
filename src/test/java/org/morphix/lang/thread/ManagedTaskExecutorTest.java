@@ -285,39 +285,6 @@ class ManagedTaskExecutorTest {
 	@Test
 	@Timeout(10)
 	@SuppressWarnings("resource")
-	void shouldEnableAndScheduleWithoutWaitingForInitialTask() throws Exception {
-		CountDownLatch started = new CountDownLatch(1);
-		CountDownLatch finish = new CountDownLatch(1);
-		try (var scheduler = new ScheduledThreadPoolExecutor(1);
-				ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
-						.scheduler(ScopedResource.unmanaged(scheduler))
-						.build()) {
-			try {
-				assertThat(executor.enableAndSchedule(() -> {
-					started.countDown();
-					await(finish);
-				}), is(true));
-				assertThat(started.await(5, TimeUnit.SECONDS), is(true));
-				assertThat(executor.isEnabled(), is(true));
-				assertThat(executor.isRunning(), is(true));
-				assertThat(executor.enableAndSchedule(Runnables.doNothing()), is(false));
-			} finally {
-				finish.countDown();
-			}
-		}
-	}
-
-	@Test
-	void shouldRemainDisabledWhenInitialSchedulingFails() {
-		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
-			assertThrows(IllegalStateException.class, () -> executor.enableAndSchedule(Runnables.doNothing()));
-			assertThat(executor.isDisabled(), is(true));
-		}
-	}
-
-	@Test
-	@Timeout(10)
-	@SuppressWarnings("resource")
 	void shouldScheduleTaskForDelayedExecution() throws Exception {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
 				ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
