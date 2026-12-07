@@ -552,7 +552,6 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 		} else {
 			List<Runnable> remaining = executor.shutdownNow();
 			logger.warn("Scheduler forced shutdown with {} remaining tasks.", remaining.size());
-
 			long timeoutMillis = terminationTimeout.toMillis();
 			if (timeoutMillis > 0 && !isRunningOnCurrentThread()) {
 				executor.awaitTermination(timeoutMillis, TimeUnit.MILLISECONDS);
