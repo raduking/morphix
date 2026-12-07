@@ -57,6 +57,60 @@ class SequentialTaskSchedulerTest {
 	private static final String TEST_EXCEPTION_MESSAGE = "Expected test exception";
 
 	@Test
+	@SuppressWarnings("resource")
+	void shouldPreserveWaitingTaskWhenReplacementIsRejected() {
+		ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+		ScheduledFuture<?> future = mock(ScheduledFuture.class);
+		ArgumentCaptor<Runnable> callbacks = ArgumentCaptor.forClass(Runnable.class);
+		when(scheduler.schedule(callbacks.capture(), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
+			if (callbacks.getAllValues().size() > 1) {
+				throw new RejectedExecutionException("replacement rejected");
+			}
+			return future;
+		});
+		try (SequentialTaskScheduler executor = SequentialTaskScheduler.builder()
+				.scheduler(ScopedResource.unmanaged(scheduler))
+				.build()) {
+			Runnable original = mock(Runnable.class);
+			Runnable replacement = mock(Runnable.class);
+			executor.enable();
+			executor.schedule(original, Duration.ofSeconds(1));
+			Duration oneSecond = Duration.ofSeconds(1);
+			assertThrows(RejectedExecutionException.class, () -> executor.schedule(replacement, oneSecond));
+			callbacks.getAllValues().getFirst().run();
+			verify(original).run();
+			verify(replacement, never()).run();
+			assertThat(executor.isScheduled(), is(false));
+		}
+	}
+
+	@Test
+	@SuppressWarnings("resource")
+	void shouldRunInlineCallbackAfterPublicationOutsideLock() {
+		ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+		ScheduledFuture<?> future = mock(ScheduledFuture.class);
+		when(scheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
+			invocation.<Runnable>getArgument(0).run();
+			return future;
+		});
+		try (SequentialTaskScheduler executor = SequentialTaskScheduler.builder()
+				.scheduler(ScopedResource.unmanaged(scheduler))
+				.build()) {
+			Runnable task = mock(Runnable.class);
+			executor.enable();
+			assertThat(executor.schedule(() -> {
+				assertThat(((java.util.concurrent.locks.ReentrantLock) executor.lock()).isHeldByCurrentThread(), is(false));
+				assertThat(executor.isRunning(), is(true));
+				task.run();
+			}, Duration.ZERO), is(true));
+			verify(task).run();
+			assertThat(executor.isScheduled(), is(false));
+			assertThat(executor.isRunning(), is(false));
+		}
+		verify(future, never()).cancel(false);
+	}
+
+	@Test
 	void shouldBeDisabledByDefault() {
 		ManualScheduler scheduler = new ManualScheduler();
 		try (SequentialTaskScheduler executor = scheduler.builder().build()) {

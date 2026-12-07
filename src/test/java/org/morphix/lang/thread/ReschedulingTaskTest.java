@@ -446,7 +446,7 @@ class ReschedulingTaskTest {
 					.build()) {
 				assertThat(task.enable(), is(true));
 				assertThat(refreshThread.get(), is(sameInstance(Thread.currentThread())));
-				verify(scheduler).schedule(any(Runnable.class), eq(Duration.ofHours(1).toNanos()), eq(TimeUnit.NANOSECONDS));
+				verify(scheduler).schedule(any(Runnable.class), eq(Duration.ofHours(1).toMillis()), eq(TimeUnit.MILLISECONDS));
 			}
 		}
 
@@ -1095,7 +1095,7 @@ class ReschedulingTaskTest {
 				} finally {
 					scheduleLock.unlock();
 				}
-			}).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.NANOSECONDS));
+			}).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
 
 			ScopedResource<ScheduledExecutorService> resource = ScopedResource.unmanaged(scheduledExecutor);
 
@@ -1513,6 +1513,37 @@ class ReschedulingTaskTest {
 
 		@Test
 		@SuppressWarnings("resource")
+		void shouldPreserveBackoffWhenSchedulerInvokesCallbacksBeforeReturning() throws Exception {
+			ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+			ScheduledFuture<?> future = mock(ScheduledFuture.class);
+			List<Long> delays = new CopyOnWriteArrayList<>();
+			AtomicInteger executions = new AtomicInteger();
+			doAnswer(invocation -> {
+				TimeUnit unit = invocation.getArgument(2);
+				delays.add(unit.toMillis(invocation.getArgument(1)));
+				if (delays.size() <= 4) {
+					invocation.<Runnable>getArgument(0).run();
+				}
+				return future;
+			}).when(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+			try (ReschedulingTask task = ReschedulingTask.builder()
+					.scheduler(ScopedResource.unmanaged(scheduler))
+					.task(() -> {
+						executions.incrementAndGet();
+						throw new IllegalStateException("refresh failed");
+					})
+					.minDelay(Duration.ofMillis(100))
+					.nextDelay(() -> Duration.ofMillis(Math.min(100L << (executions.get() - 1), 800L)))
+					.build()) {
+				task.enable();
+				assertThat(delays, is(List.of(100L, 200L, 400L, 800L, 800L)));
+				assertThat(executions.get(), is(5));
+				assertThat(task.isScheduled(), is(true));
+			}
+		}
+
+		@Test
+		@SuppressWarnings("resource")
 		void shouldResumeSchedulingWhenReenabledAfterRefreshSkippedScheduling() throws Exception {
 			ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
 			ScheduledFuture<?> future = mock(ScheduledFuture.class);
@@ -1539,7 +1570,7 @@ class ReschedulingTaskTest {
 				assertThat(executions.get(), is(1));
 				assertThat(task.isEnabled(), is(true));
 				assertThat(task.isScheduled(), is(true));
-				verify(scheduler).schedule(any(Runnable.class), eq(Duration.ofHours(1).toNanos()), eq(TimeUnit.NANOSECONDS));
+				verify(scheduler).schedule(any(Runnable.class), eq(Duration.ofHours(1).toMillis()), eq(TimeUnit.MILLISECONDS));
 			}
 		}
 
@@ -1582,7 +1613,7 @@ class ReschedulingTaskTest {
 					finish.countDown();
 					execution.get(5, TimeUnit.SECONDS);
 					assertThat(executions.get(), is(1));
-					verify(scheduledExecutor).schedule(any(Runnable.class), eq(Duration.ofHours(1).toNanos()), eq(TimeUnit.NANOSECONDS));
+					verify(scheduledExecutor).schedule(any(Runnable.class), eq(Duration.ofHours(1).toMillis()), eq(TimeUnit.MILLISECONDS));
 					assertThat(task.isScheduled(), is(true));
 				} finally {
 					finish.countDown();

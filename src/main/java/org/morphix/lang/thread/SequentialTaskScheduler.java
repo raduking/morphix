@@ -142,6 +142,21 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 	private Thread runningThread;
 
 	/**
+	 * Generates unique scheduling identities, guarded by {@link #lock}.
+	 */
+	private long submissionSequence;
+
+	/**
+	 * Identifies the submission whose future has been published, guarded by {@link #lock}.
+	 */
+	private long publishedVersion;
+
+	/**
+	 * Identifies a callback received before its scheduler call returned, guarded by {@link #lock}.
+	 */
+	private long triggeredVersion;
+
+	/**
 	 * Constructor with builder.
 	 *
 	 * @param builder the builder
@@ -274,60 +289,95 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 	 * @param delay delay measured from submission
 	 * @return true if accepted, false if disabled or closed
 	 */
+	@SuppressWarnings("resource")
 	public boolean schedule(final Runnable task, final Duration delay) {
 		Objects.requireNonNull(task, "task must not be null");
 		Objects.requireNonNull(delay, "delay must not be null");
-		Runnable afterSchedule = locked(() -> unsafeSchedule(task, delay));
-		if (null == afterSchedule) {
-			return false;
+		ScheduledFuture<?> future;
+		ScheduledFuture<?> futureToCancel;
+		Runnable current = null;
+		lock.lock();
+		try {
+			if (State.ENABLED != state) {
+				return false;
+			}
+			long version = ++submissionSequence;
+			long previousVersion = scheduleVersion;
+			scheduleVersion = version;
+			try {
+				future = scheduler.unwrap().schedule(() -> execute(version), delay.toMillis(), TimeUnit.MILLISECONDS);
+			} catch (Throwable t) { // NOSONAR need to update the scheduling version even if the scheduler rejects the task
+				if (isCurrentSubmission(version)) {
+					scheduleVersion = previousVersion;
+				}
+				throw t;
+			}
+			if (isCurrentSubmission(version)) {
+				futureToCancel = scheduledTask == future ? null : scheduledTask;
+				unsafePublish(task, future, version);
+				current = unsafeStartNextTask();
+			} else {
+				// disable, close or a newer submission superseded this future before publication.
+				futureToCancel = future;
+			}
+		} finally {
+			lock.unlock();
 		}
-		afterSchedule.run();
+		try {
+			cancel(futureToCancel);
+		} finally {
+			runTasks(current);
+		}
 		return true;
 	}
 
 	/**
-	 * Publishes the next task under the lock, returning cancellation work to run outside it. This method is not thread safe
-	 * and should be always be called while holding the lock.
+	 * Returns whether a submission still owns the scheduling slot. Called while holding the lock.
 	 *
-	 * @param task the task to execute
-	 * @param delay delay measured from submission
-	 * @return deferred cancellation, or null if disabled
+	 * @param version submission identity
+	 * @return true unless a newer submission or lifecycle change superseded it
 	 */
-	@SuppressWarnings("resource")
-	private Runnable unsafeSchedule(final Runnable task, final Duration delay) {
-		if (State.ENABLED != state) {
-			return null;
-		}
-		long version = scheduleVersion + 1;
-		ScheduledFuture<?> future = scheduler.unwrap()
-				.schedule(() -> execute(version), delay.toNanos(), TimeUnit.NANOSECONDS);
-		if (scheduleVersion + 1 != version) {
-			return () -> cancel(future);
-		}
-		ScheduledFuture<?> previous = unsafeDetachScheduledTask();
-		scheduleVersion = version;
-		scheduledTask = future;
-		nextTask = task;
-		return () -> {
-			if (previous != future) {
-				cancel(previous);
-			}
-		};
+	private boolean isCurrentSubmission(final long version) {
+		return scheduleVersion == version;
 	}
 
 	/**
-	 * Makes the scheduled task eligible and starts it if idle.
+	 * Publishes an accepted submission, keeping it eligible if its callback already arrived. Called while holding the lock.
+	 *
+	 * @param task the accepted task
+	 * @param future the scheduler future
+	 * @param version submission identity
+	 */
+	private void unsafePublish(final Runnable task, final ScheduledFuture<?> future, final long version) {
+		publishedVersion = version;
+		nextTask = task;
+		scheduledTask = triggeredVersion == version ? null : future;
+	}
+
+	/**
+	 * Makes the scheduled task eligible and starts it if idle. An inline callback is recorded until publication finishes.
 	 *
 	 * @param version scheduled submission identity
 	 */
 	private void execute(final long version) {
-		Runnable task = locked(() -> {
-			if (version != scheduleVersion || null == scheduledTask) {
-				return null;
+		Runnable task;
+		lock.lock();
+		try {
+			if (!isCurrentSubmission(version)) {
+				return;
+			}
+			if (publishedVersion != version) {
+				triggeredVersion = version;
+				return;
+			}
+			if (null == scheduledTask) {
+				return;
 			}
 			scheduledTask = null;
-			return unsafeStartNextTask();
-		});
+			task = unsafeStartNextTask();
+		} finally {
+			lock.unlock();
+		}
 		runTasks(task);
 	}
 
@@ -372,17 +422,18 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 	 * @return the next task to run, or null
 	 */
 	private Runnable finishExecution(final boolean completed) {
-		if (completed) {
-			return locked(() -> {
-				runningThread = null;
-				return unsafeStartNextTask();
-			});
-		}
-		ScheduledFuture<?> previous = locked(() -> {
+		ScheduledFuture<?> previous;
+		lock.lock();
+		try {
 			runningThread = null;
+			if (completed) {
+				return unsafeStartNextTask();
+			}
 			nextTask = null;
-			return unsafeDetachScheduledTask();
-		});
+			previous = unsafeDetachScheduledTask();
+		} finally {
+			lock.unlock();
+		}
 		cancel(previous);
 		return null;
 	}
@@ -396,7 +447,7 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 	 */
 	private ScheduledFuture<?> unsafeDetachScheduledTask() {
 		ScheduledFuture<?> previous = scheduledTask;
-		++scheduleVersion;
+		scheduleVersion = ++submissionSequence;
 		scheduledTask = null;
 		return previous;
 	}
