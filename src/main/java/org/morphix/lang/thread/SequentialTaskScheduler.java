@@ -159,16 +159,25 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 	 * @throws IllegalStateException if closed
 	 */
 	public boolean enable() {
-		return locked(() -> {
-			if (State.CLOSED == state) {
-				throw new IllegalStateException("Cannot enable a closed managed task executor");
-			}
-			if (State.ENABLED == state) {
-				return false;
-			}
-			state = State.ENABLED;
-			return true;
-		});
+		return locked(this::unsafeEnable);
+	}
+
+	/**
+	 * Enables execution without starting a task. This method is not thread safe and should be always be called while
+	 * holding the lock.
+	 *
+	 * @return true if newly enabled
+	 * @throws IllegalStateException if closed
+	 */
+	private boolean unsafeEnable() {
+		if (State.CLOSED == state) {
+			throw new IllegalStateException("Cannot enable a closed managed task executor");
+		}
+		if (State.ENABLED == state) {
+			return false;
+		}
+		state = State.ENABLED;
+		return true;
 	}
 
 	/**
@@ -180,17 +189,17 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 	boolean enable(final Runnable task) {
 		Objects.requireNonNull(task, "task must not be null");
 		Runnable afterEnable = locked(() -> {
-			if (!enable()) {
+			if (!unsafeEnable()) {
 				return null;
 			}
 			long version = scheduleVersion;
 			try {
-				return scheduleLocked(task, Duration.ZERO);
-			} catch (RuntimeException | Error e) {
+				return unsafeSchedule(task, Duration.ZERO);
+			} catch (Throwable t) { // NOSONAR prevent leaving the executor enabled on task failure
 				if (State.ENABLED == state && scheduleVersion == version) {
 					state = State.DISABLED;
 				}
-				throw e;
+				throw t;
 			}
 		});
 		if (null == afterEnable) {
@@ -259,7 +268,7 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 	public boolean schedule(final Runnable task, final Duration delay) {
 		Objects.requireNonNull(task, "task must not be null");
 		Objects.requireNonNull(delay, "delay must not be null");
-		Runnable afterSchedule = locked(() -> scheduleLocked(task, delay));
+		Runnable afterSchedule = locked(() -> unsafeSchedule(task, delay));
 		if (null == afterSchedule) {
 			return false;
 		}
@@ -275,7 +284,7 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 	 * @return deferred cancellation, or null if disabled
 	 */
 	@SuppressWarnings("resource")
-	private Runnable scheduleLocked(final Runnable task, final Duration delay) {
+	private Runnable unsafeSchedule(final Runnable task, final Duration delay) {
 		if (State.ENABLED != state) {
 			return null;
 		}
@@ -550,6 +559,9 @@ public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseabl
 		 */
 		private Retry taskCancelRetry;
 
+		/**
+		 * Optional wait after forced scheduler shutdown. Optional, defaults to zero (do not wait).
+		 */
 		private Duration terminationTimeout = Duration.ZERO;
 
 		/**

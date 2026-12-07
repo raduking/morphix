@@ -263,11 +263,8 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @throws IllegalStateException if the task has been closed
 	 */
 	public boolean enable() {
-		if (!taskScheduler.enable(this::execute)) {
-			return false;
-		}
 		logger.debug("[{}] Enabling rescheduling task.", name);
-		return true;
+		return taskScheduler.enable(this::execute);
 	}
 
 	/**
@@ -276,11 +273,8 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if newly disabled
 	 */
 	public boolean disable() {
-		if (!taskScheduler.disable()) {
-			return false;
-		}
 		logger.debug("[{}] Disabling rescheduling task.", name);
-		return true;
+		return taskScheduler.disable();
 	}
 
 	/**
