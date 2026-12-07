@@ -34,9 +34,9 @@ import org.morphix.reflection.Constructors;
  * A reusable component that allows a task to reschedule itself based on a dynamic delay. The task will execute a
  * provided {@link Runnable} and then reschedule itself using a delay supplied by a {@link Supplier}.
  * <p>
- * The task can be enabled or disabled, and delegates scheduling and cancellation to {@link ManagedTaskExecutor} to ensure that only one
- * instance of the task is scheduled at any time. The scheduling is done after the current task execution finishes, so
- * if the task takes longer than the delay, it will not cause overlapping executions.
+ * The task can be enabled or disabled, and delegates scheduling and cancellation to {@link ManagedTaskExecutor} to
+ * ensure that only one instance of the task is scheduled at any time. The scheduling is done after the current task
+ * execution finishes, so if the task takes longer than the delay, it will not cause overlapping executions.
  * <p>
  * Enabling the task will start the task execution on the same thread that called {@link #enable()} and rescheduling
  * will be done on a separate thread managed by the provided {@link ScheduledExecutorService}. If a refresh is already
@@ -45,7 +45,8 @@ import org.morphix.reflection.Constructors;
  * it is no longer needed.
  * <p>
  * Whether the task is enabled and whether a scheduler future is still pending are separate concerns. The task may be
- * enabled with no pending future while the initial refresh runs on the thread that called {@link #enable()}, or while a scheduled refresh is running.
+ * enabled with no pending future while the initial refresh runs on the thread that called {@link #enable()}, or while a
+ * scheduled refresh is running.
  * <p>
  * Useful for token refreshers, cache refreshers, heart-beat mechanisms, etc.
  *
@@ -192,9 +193,6 @@ public class ReschedulingTask implements AutoCloseable {
 		this.taskCancelRetry = Nullables.nonNullOrDefault(builder.taskCancelRetry, Retry::noRetry);
 		this.interruptOnCancel = builder.interruptOnCancel;
 		this.terminationTimeout = Nullables.nonNullOrDefault(builder.terminationTimeout, () -> Default.TERMINATION_TIMEOUT);
-		if (terminationTimeout.isNegative()) {
-			throw new IllegalArgumentException("terminationTimeout must be greater than or equal to zero");
-		}
 		this.executor = ManagedTaskExecutor.builder()
 				.scheduler(scheduler)
 				.taskCancelRetry(taskCancelRetry)

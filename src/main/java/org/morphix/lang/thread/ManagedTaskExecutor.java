@@ -103,7 +103,6 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	private final Duration terminationTimeout;
 	private final IntConsumer remainingTasks;
 
-
 	/**
 	 * The future of the next task, while its delay has not been processed, guarded by {@link #lock}.
 	 */
@@ -176,9 +175,9 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	}
 
 	/**
-	 * Enables execution and atomically claims the initial task when idle. If execution is
-	 * still owned by an earlier activation, retains a continuation instead. The running
-	 * task may replace that continuation with its normal next submission.
+	 * Enables execution and atomically claims the initial task when idle. If execution is still owned by an earlier
+	 * activation, retains a continuation instead. The running task may replace that continuation with its normal next
+	 * submission.
 	 *
 	 * @param initialTask the task to execute when idle
 	 * @param continuation the task to execute when the previous owner releases execution
@@ -522,29 +521,37 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 *
 	 * @param canceled whether the scheduled task was successfully canceled or already done
 	 */
-	@SuppressWarnings("resource")
 	private void closeScheduler(final boolean canceled) {
 		if (null == scheduler) {
 			return;
 		}
 		try {
-			scheduler.closeIfManaged(() -> {
-				ScheduledExecutorService executor = scheduler.unwrap();
-				if (canceled) {
-					executor.shutdown();
-				} else {
-					var remaining = executor.shutdownNow();
-					int count = null == remaining ? 0 : remaining.size();
-					remainingTasks.accept(count);
-					if (!terminationTimeout.isZero() && !locked(() -> runningThread == Thread.currentThread())) {
-						executor.awaitTermination(terminationTimeout.toMillis(), TimeUnit.MILLISECONDS);
-					}
-				}
-			});
+			scheduler.closeIfManaged(() -> closeRefreshScheduler(canceled));
 		} catch (RuntimeException e) {
 			throw e;
 		} catch (Exception e) {
 			throw new IllegalStateException("Cannot close scheduler", e);
+		}
+	}
+
+	/**
+	 * Closes the refresh scheduler by attempting to cancel any currently scheduled task. If cancellation fails, it forces a
+	 * shutdown of the scheduler and logs remaining tasks count.
+	 *
+	 * @param cancelled whether the scheduled task was successfully cancelled
+	 */
+	@SuppressWarnings("resource")
+	private void closeRefreshScheduler(final boolean canceled) throws InterruptedException {
+		ScheduledExecutorService executor = scheduler.unwrap();
+		if (canceled) {
+			executor.shutdown();
+		} else {
+			var remaining = executor.shutdownNow();
+			int count = null == remaining ? 0 : remaining.size();
+			remainingTasks.accept(count);
+			if (!terminationTimeout.isZero() && !locked(() -> runningThread == Thread.currentThread())) {
+				executor.awaitTermination(terminationTimeout.toMillis(), TimeUnit.MILLISECONDS);
+			}
 		}
 	}
 
@@ -566,7 +573,9 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 		private Retry taskCancelRetry;
 
 		private Duration terminationTimeout = Duration.ZERO;
-		private IntConsumer remainingTasks = count -> { };
+		private IntConsumer remainingTasks = count -> {
+			// empty
+		};
 
 		/**
 		 * Whether to interrupt the running task on disable or close. Optional, defaults to false.

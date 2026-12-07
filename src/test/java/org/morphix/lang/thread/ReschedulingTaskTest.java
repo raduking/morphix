@@ -1120,8 +1120,6 @@ class ReschedulingTaskTest {
 			assertThat(completed, is(true));
 			assertThat(counter.get(), equalTo(executionCount));
 		}
-
-
 	}
 
 	@Nested
@@ -1274,7 +1272,6 @@ class ReschedulingTaskTest {
 			verify(logger).debug("[{}] Disabling rescheduling task.", TASK_NAME);
 		}
 
-
 		@Test
 		@SuppressWarnings("resource")
 		void shouldLogScheduledNewTaskWhenNextExecutionIsScheduled() {
@@ -1296,9 +1293,6 @@ class ReschedulingTaskTest {
 			verify(logger).debug("[{}] Scheduling next execution in {}ms.", TASK_NAME, Duration.ofSeconds(5).toMillis());
 
 		}
-
-
-
 
 		@Test
 		@SuppressWarnings("resource")
@@ -1364,7 +1358,6 @@ class ReschedulingTaskTest {
 
 			verify(logger).error("[{}] Error during task execution.", TASK_NAME, exception);
 		}
-
 	}
 
 	@Nested
