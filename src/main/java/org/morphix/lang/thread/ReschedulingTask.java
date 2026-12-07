@@ -387,12 +387,7 @@ public class ReschedulingTask implements AutoCloseable {
 	private void execute() {
 		State previous = state.compareAndExchange(State.ENABLED, State.ENABLED_RUNNING);
 		if (State.ENABLED != previous) {
-			logger.debug(switch (previous) {
-				case CLOSED -> "[{}] Scheduler is closed, skipping execution.";
-				case ENABLED_RUNNING -> "[{}] Task is already running, skipping execution.";
-				case DISABLED_RUNNING -> "[{}] Scheduler is disabled and task is still running, skipping execution.";
-				default -> "[{}] Scheduler is disabled, skipping execution.";
-			}, name);
+			logger.debug(skipExecutionMessage(previous), name);
 			return;
 		}
 		ScheduledFuture<?> tracked = scheduledTask.get();
@@ -414,6 +409,21 @@ public class ReschedulingTask implements AutoCloseable {
 				logger.debug("[{}] Scheduler is disabled, skipping scheduling next execution.", name);
 			}
 		}
+	}
+
+	/**
+	 * Returns a message indicating why the execution was skipped based on the previous state of the task.
+	 *
+	 * @param previous the previous state of the task
+	 * @return a message indicating why the execution was skipped
+	 */
+	private static String skipExecutionMessage(final State previous) {
+		return switch (previous) {
+			case CLOSED -> "[{}] Scheduler is closed, skipping execution.";
+			case ENABLED_RUNNING -> "[{}] Task is already running, skipping execution.";
+			case DISABLED_RUNNING -> "[{}] Scheduler is disabled and task is still running, skipping execution.";
+			default -> "[{}] Scheduler is disabled, skipping execution.";
+		};
 	}
 
 	/**
