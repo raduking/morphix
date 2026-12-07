@@ -198,7 +198,6 @@ public class ReschedulingTask implements AutoCloseable {
 				.taskCancelRetry(taskCancelRetry)
 				.interruptOnCancel(interruptOnCancel)
 				.terminationTimeout(terminationTimeout)
-				.remainingTasks(count -> logger.warn("[{}] Scheduler closed with {} remaining tasks.", name, count))
 				.build();
 	}
 
