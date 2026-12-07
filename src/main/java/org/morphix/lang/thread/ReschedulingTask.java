@@ -34,19 +34,16 @@ import org.morphix.reflection.Constructors;
  * A reusable component that allows a task to reschedule itself based on a dynamic delay. The task will execute a
  * provided {@link Runnable} and then reschedule itself using a delay supplied by a {@link Supplier}.
  * <p>
- * The task can be enabled or disabled, and delegates scheduling and cancellation to {@link ManagedTaskExecutor} to
+ * The task can be enabled or disabled, and delegates scheduling and cancellation to {@link SequentialTaskScheduler} to
  * ensure that only one instance of the task is scheduled at any time. The scheduling is done after the current task
  * execution finishes, so if the task takes longer than the delay, it will not cause overlapping executions.
  * <p>
- * Enabling the task will start the task execution on the same thread that called {@link #enable()} and rescheduling
- * will be done on a separate thread managed by the provided {@link ScheduledExecutorService}. If a refresh is already
- * running, enabling permits it to reschedule rather than starting another refresh. Disabling it will stop any future
- * executions and cancel any currently scheduled task. The task also provides a close method to clean up resources when
- * it is no longer needed.
+ * Enabling submits the initial execution to the scheduler with zero delay and returns without waiting for the refresh.
+ * Disabling stops future executions and cancels any waiting task. Re-enabling during a refresh never overlaps executions.
+ * Closing releases managed resources.
  * <p>
  * Whether the task is enabled and whether a scheduler future is still pending are separate concerns. The task may be
- * enabled with no pending future while the initial refresh runs on the thread that called {@link #enable()}, or while a
- * scheduled refresh is running.
+ * enabled with no pending future while a refresh is running.
  * <p>
  * Useful for token refreshers, cache refreshers, heart-beat mechanisms, etc.
  *
@@ -169,7 +166,7 @@ public class ReschedulingTask implements AutoCloseable {
 	/**
 	 * Owns task lifecycle, scheduling and execution.
 	 */
-	private final ManagedTaskExecutor executor;
+	private final SequentialTaskScheduler taskScheduler;
 
 	/**
 	 * Constructor with builder.
@@ -193,7 +190,7 @@ public class ReschedulingTask implements AutoCloseable {
 		this.taskCancelRetry = Nullables.nonNullOrDefault(builder.taskCancelRetry, Retry::noRetry);
 		this.interruptOnCancel = builder.interruptOnCancel;
 		this.terminationTimeout = Nullables.nonNullOrDefault(builder.terminationTimeout, () -> Default.TERMINATION_TIMEOUT);
-		this.executor = ManagedTaskExecutor.builder()
+		this.taskScheduler = SequentialTaskScheduler.builder()
 				.scheduler(scheduler)
 				.taskCancelRetry(taskCancelRetry)
 				.interruptOnCancel(interruptOnCancel)
@@ -226,7 +223,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 */
 	@Override
 	public void close() throws Exception {
-		executor.close();
+		taskScheduler.close();
 	}
 
 	/**
@@ -256,7 +253,7 @@ public class ReschedulingTask implements AutoCloseable {
 		}
 		Duration delay = Comparables.max(nextDelaySupplier.get(), minDelay);
 		logger.debug("[{}] Scheduling next execution in {}ms.", name, delay.toMillis());
-		executor.schedule(this::execute, delay);
+		taskScheduler.schedule(this::execute, delay);
 	}
 
 	/**
@@ -266,14 +263,11 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @throws IllegalStateException if the task has been closed
 	 */
 	public boolean enable() {
-		return executor.enable(() -> {
-			logger.debug("[{}] Enabling rescheduling task.", name);
-			if (executor.isEnabled()) {
-				execute();
-			} else {
-				logger.debug("[{}] Scheduler is disabled, skipping execution.", name);
-			}
-		}, this::scheduleNext);
+		if (!taskScheduler.enable(this::execute)) {
+			return false;
+		}
+		logger.debug("[{}] Enabling rescheduling task.", name);
+		return true;
 	}
 
 	/**
@@ -282,7 +276,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if newly disabled
 	 */
 	public boolean disable() {
-		if (!executor.disable()) {
+		if (!taskScheduler.disable()) {
 			return false;
 		}
 		logger.debug("[{}] Disabling rescheduling task.", name);
@@ -309,7 +303,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if enabled, false if disabled
 	 */
 	public boolean isEnabled() {
-		return executor.isEnabled();
+		return taskScheduler.isEnabled();
 	}
 
 	/**
@@ -327,7 +321,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if a task is scheduled and not done, false otherwise
 	 */
 	public boolean isScheduled() {
-		return executor.isScheduled();
+		return taskScheduler.isScheduled();
 	}
 
 	/**

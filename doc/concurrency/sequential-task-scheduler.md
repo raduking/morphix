@@ -1,24 +1,24 @@
-# ManagedTaskExecutor
+# SequentialTaskScheduler
 
 ## Purpose
 
-Manage task lifecycle, sequential execution, scheduling, cancellation and scheduler ownership independently of task-specific scheduling policy. ReschedulingTask migration is a separate step.
+Manage task lifecycle, sequential execution, scheduling, cancellation and scheduler ownership independently of task-specific scheduling policy. Used by `ReschedulingTask` for its initial and subsequent refreshes.
 
 ## Configuration
 
 ```java
-ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
+SequentialTaskScheduler executor = SequentialTaskScheduler.builder()
         .scheduler(ScopedResource.unmanaged(scheduler))
         .taskCancelRetry(Retry.of(WaitCounter.of(3, Duration.ofMillis(100))))
         .interruptOnCancel(false)
         .build();
 ```
 
-All options are optional:
+A scoped scheduler is required. Other options are optional:
 
 | Option | Default |
 | --- | --- |
-| scheduler | None (synchronous execution only) |
+| scheduler | Required |
 | taskCancelRetry | Retry.noRetry() |
 | interruptOnCancel | false |
 
@@ -39,22 +39,24 @@ The executor starts disabled. Closing is terminal. Enabling a closed executor th
 
 ## Sequential execution
 
-At most one task owns execution at any time. An idle executor executes an immediate submission on the calling thread. A busy executor retains only the latest waiting task. Immediate and delayed submissions share the same next-task slot.
+At most one task owns execution at any time. Immediate submissions use the scheduler with zero delay. A busy executor retains only the latest waiting task. Immediate and delayed submissions share the same next-task slot.
 
 ```mermaid
 sequenceDiagram
-    participant A as Running task thread
-    participant E as ManagedTaskExecutor
+    participant A as Scheduler worker A
+    participant E as SequentialTaskScheduler
     participant B as Submitting thread
-    A->>E: execute A: claim ownership
-    B->>E: execute B: retain next task
+    participant C as Scheduler worker B
+    A->>E: callback A: claim ownership
+    B->>E: execute B: schedule zero delay
     B->>E: execute C: replace B with C
+    C->>E: callback C: mark eligible
     A->>E: finish A: claim C
     A->>A: run C outside lock
     A->>E: finish C: release ownership
 ```
 
-Pending tasks run on the thread that owns execution, using an iterative loop rather than recursion. On normal completion, ownership transfers atomically to the next eligible task. On failure, waiting work is discarded and ownership is released. Exceptions propagate to the executing caller or are captured by the scheduler's future; a caller that submitted pending work has already returned.
+Pending tasks run on the thread that owns execution, using an iterative loop rather than recursion. On normal completion, ownership transfers atomically to the next eligible task. On failure, waiting work is discarded and ownership is released. Exceptions are captured by the scheduler's future; submission does not wait for execution.
 
 ## Delayed execution
 
@@ -63,7 +65,7 @@ The delay is measured from submission. When the scheduler callback fires, the ta
 ```mermaid
 sequenceDiagram
     participant B as Submitting thread
-    participant E as ManagedTaskExecutor
+    participant E as SequentialTaskScheduler
     participant S as Scheduler
     B->>E: schedule A (version 1)
     B->>E: schedule B (version 2)
@@ -84,7 +86,7 @@ private ScheduledFuture<?> scheduledTask;
 private long scheduleVersion;
 ```
 
-The lock guards all mutable state. `ManagedTaskExecutor` implements `Lockable` and inherits its `locked()` methods for protected state transitions. A non-null runningThread identifies the execution owner and is also used to request interruption. A non-null scheduledTask indicates that the next task's scheduler callback has not yet been processed. The scheduleVersion distinguishes obsolete callbacks from the current submission.
+The lock guards all mutable state. `SequentialTaskScheduler` implements `Lockable` and inherits its `locked()` methods for protected state transitions. A non-null runningThread identifies the execution owner and is also used to request interruption. A non-null scheduledTask indicates that the next task's scheduler callback has not yet been processed. The scheduleVersion distinguishes obsolete callbacks from the current submission.
 
 User task bodies and cancellation retries run outside the lock. The lock is non-fair; admission order is not guaranteed. A task already claimed for execution may enter its body after disable or close.
 
@@ -98,10 +100,10 @@ Running tasks are never interrupted by replacement submissions. Disable and clos
 
 Closing an executor shuts down a managed scheduler; an unmanaged scheduler is never shut down by this component. Successful cancellation uses shutdown(); failed cancellation during close uses shutdownNow() to prevent delayed callbacks from keeping the scheduler alive. Forced shutdown may interrupt scheduler workers regardless of interruptOnCancel.
 
-Shutdown does not wait for termination, allowing a scheduled task to close its own executor without waiting for itself. Cancellation failures from earlier replacements or disables are not retained; the forced shutdown decision is based on the future detached during close.
+Shutdown does not wait for termination by default. An optional timeout applies to forced shutdown, except when the running task closes its own scheduler. Cancellation failures from earlier replacements or disables are not retained; the forced shutdown decision is based on the future detached during close.
 
 ## Verification
 
 Tests cover the standard `Executor` contract, lifecycle, sequential ownership, immediate and delayed replacement, obsolete callbacks, exceptions, interruption, cancellation retries, managed and unmanaged scheduler shutdown, and self-close.
 
-The next step is migration of ReschedulingTask; it is intentionally outside this change.
+`ReschedulingTask.enable()` schedules the initial refresh with zero delay and returns without waiting for it. Re-enabling during a running refresh does not overlap executions; its normal next refresh can supersede the waiting initial submission.

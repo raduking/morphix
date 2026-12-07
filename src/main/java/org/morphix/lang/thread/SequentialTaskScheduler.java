@@ -34,14 +34,14 @@ import org.morphix.reflection.Constructors;
  * An executor starts disabled. Closing is permanent. Disabling or closing does not release ownership of a running task:
  * ownership is released only when the task returns or throws.
  * <p>
- * An idle executor executes on the calling thread. The executor retains only the latest waiting task, which executes
+ * All submissions are executed by the supplied scheduler. The scheduler retains only the latest waiting task, which executes
  * when its delay has elapsed and the running task has completed. Disabling, closing or a task failure discards pending
  * work. Interruption on disable or close is optional and cooperative. The executor does not clear a thread's
  * interrupted status.
  *
  * @author Radu Sebastian LAZIN
  */
-public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
+public class SequentialTaskScheduler implements Executor, Lockable, AutoCloseable {
 
 	/**
 	 * Executor lifecycle.
@@ -85,7 +85,7 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	}
 
 	/**
-	 * The scoped scheduler, or null for synchronous execution only.
+	 * The scoped scheduler used for all task execution.
 	 */
 	private final ScopedResource<ScheduledExecutorService> scheduler;
 
@@ -136,15 +136,15 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 *
 	 * @param builder the builder
 	 */
-	private ManagedTaskExecutor(final Builder builder) {
-		this.scheduler = builder.scheduler;
+	private SequentialTaskScheduler(final Builder builder) {
+		this.scheduler = Objects.requireNonNull(builder.scheduler, "scheduler must not be null");
 		this.interruptOnCancel = builder.interruptOnCancel;
 		this.taskCancelRetry = Nullables.nonNullOrDefault(builder.taskCancelRetry, Retry::noRetry);
 		this.terminationTimeout = builder.terminationTimeout;
 	}
 
 	/**
-	 * Creates a new builder for {@link ManagedTaskExecutor}.
+	 * Creates a new builder for {@link SequentialTaskScheduler}.
 	 *
 	 * @return the builder
 	 */
@@ -172,29 +172,31 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	}
 
 	/**
-	 * Enables execution and atomically claims the initial task when idle. If execution is still owned by an earlier
-	 * activation, retains a continuation instead. The running task may replace that continuation with its normal next
-	 * submission.
+	 * Enables execution and schedules the initial task with zero delay.
 	 *
-	 * @param initialTask the task to execute when idle
-	 * @param continuation the task to execute when the previous owner releases execution
+	 * @param task the initial task
 	 * @return true if newly enabled
 	 */
-	boolean enable(final Runnable initialTask, final Runnable continuation) {
-		Objects.requireNonNull(initialTask, "initialTask must not be null");
-		Objects.requireNonNull(continuation, "continuation must not be null");
-		Runnable execution = locked(() -> {
+	boolean enable(final Runnable task) {
+		Objects.requireNonNull(task, "task must not be null");
+		Runnable afterEnable = locked(() -> {
 			if (!enable()) {
 				return null;
 			}
-			nextTask = null == runningThread ? initialTask : continuation;
-			Runnable current = startNextTask();
-			return () -> runTasks(current);
+			long version = scheduleVersion;
+			try {
+				return scheduleLocked(task, Duration.ZERO);
+			} catch (RuntimeException | Error e) {
+				if (State.ENABLED == state && scheduleVersion == version) {
+					state = State.DISABLED;
+				}
+				throw e;
+			}
 		});
-		if (null == execution) {
+		if (null == afterEnable) {
 			return false;
 		}
-		execution.run();
+		afterEnable.run();
 		return true;
 	}
 
@@ -222,7 +224,7 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	}
 
 	/**
-	 * Executes immediately if idle, otherwise replaces the next task.
+	 * Schedules execution with zero delay, replacing any waiting task.
 	 * <p>
 	 * Accepted waiting tasks may subsequently be replaced or discarded.
 	 *
@@ -238,33 +240,13 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	}
 
 	/**
-	 * Executes immediately if idle, otherwise replaces the next task.
+	 * Schedules execution with zero delay, replacing any waiting task.
 	 *
 	 * @param task the task to execute
 	 * @return true if accepted, false if disabled or closed
 	 */
 	public boolean tryExecute(final Runnable task) {
-		Objects.requireNonNull(task, "task must not be null");
-		Runnable execution = locked(() -> {
-			if (State.ENABLED != state) {
-				return null;
-			}
-			ScheduledFuture<?> previous = detachScheduledTask();
-			nextTask = task;
-			Runnable current = startNextTask();
-			return () -> {
-				try {
-					cancel(previous);
-				} finally {
-					runTasks(current);
-				}
-			};
-		});
-		if (null == execution) {
-			return false;
-		}
-		execution.run();
-		return true;
+		return schedule(task, Duration.ZERO);
 	}
 
 	/**
@@ -273,40 +255,45 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 * @param task the task to execute
 	 * @param delay delay measured from submission
 	 * @return true if accepted, false if disabled or closed
-	 * @throws IllegalStateException if no scheduler was supplied
 	 */
-	@SuppressWarnings("resource")
 	public boolean schedule(final Runnable task, final Duration delay) {
 		Objects.requireNonNull(task, "task must not be null");
 		Objects.requireNonNull(delay, "delay must not be null");
-		Runnable afterSchedule = locked(() -> {
-			if (State.ENABLED != state) {
-				return null;
-			}
-			if (null == scheduler) {
-				throw new IllegalStateException("No scheduler configured");
-			}
-			long version = scheduleVersion + 1;
-			ScheduledFuture<?> future = scheduler.unwrap()
-					.schedule(() -> execute(version), delay.toNanos(), TimeUnit.NANOSECONDS);
-			if (State.ENABLED != state || scheduleVersion + 1 != version) {
-				return () -> cancel(future);
-			}
-			ScheduledFuture<?> previous = detachScheduledTask();
-			scheduleVersion = version;
-			scheduledTask = future;
-			nextTask = task;
-			return () -> {
-				if (previous != future) {
-					cancel(previous);
-				}
-			};
-		});
+		Runnable afterSchedule = locked(() -> scheduleLocked(task, delay));
 		if (null == afterSchedule) {
 			return false;
 		}
 		afterSchedule.run();
 		return true;
+	}
+
+	/**
+	 * Publishes the next task under the lock, returning cancellation work to run outside it.
+	 *
+	 * @param task the task to execute
+	 * @param delay delay measured from submission
+	 * @return deferred cancellation, or null if disabled
+	 */
+	@SuppressWarnings("resource")
+	private Runnable scheduleLocked(final Runnable task, final Duration delay) {
+		if (State.ENABLED != state) {
+			return null;
+		}
+		long version = scheduleVersion + 1;
+		ScheduledFuture<?> future = scheduler.unwrap()
+				.schedule(() -> execute(version), delay.toNanos(), TimeUnit.NANOSECONDS);
+		if (State.ENABLED != state || scheduleVersion + 1 != version) {
+			return () -> cancel(future);
+		}
+		ScheduledFuture<?> previous = detachScheduledTask();
+		scheduleVersion = version;
+		scheduledTask = future;
+		nextTask = task;
+		return () -> {
+			if (previous != future) {
+				cancel(previous);
+			}
+		};
 	}
 
 	/**
@@ -519,11 +506,8 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 * @param canceled whether the scheduled task was successfully canceled or already done
 	 */
 	private void closeScheduler(final boolean canceled) {
-		if (null == scheduler) {
-			return;
-		}
 		try {
-			scheduler.closeIfManaged(() -> closeRefreshScheduler(canceled));
+			scheduler.closeIfManaged(() -> shutdownScheduler(canceled));
 		} catch (RuntimeException e) {
 			throw e;
 		} catch (Exception e) {
@@ -532,10 +516,9 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	}
 
 	/**
-	 * Closes the refresh scheduler by attempting to cancel any currently scheduled task. If cancellation fails, it forces a
-	 * shutdown of the scheduler.
+	 * Shuts down the scheduler, forcing shutdown if cancellation failed.
 	 *
-	 * @param cancelled whether the scheduled task was successfully cancelled
+	 * @param canceled whether the scheduled task was successfully canceled
 	 */
 	@SuppressWarnings("resource")
 	private void closeRefreshScheduler(final boolean canceled) throws InterruptedException {
@@ -551,14 +534,14 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	}
 
 	/**
-	 * Builder for {@link ManagedTaskExecutor}.
+	 * Builder for {@link SequentialTaskScheduler}.
 	 *
 	 * @author Radu Sebastian LAZIN
 	 */
 	public static class Builder {
 
 		/**
-		 * Scoped scheduler. Optional, defaults to synchronous execution only.
+		 * Required scoped scheduler.
 		 */
 		private ScopedResource<ScheduledExecutorService> scheduler;
 
@@ -582,12 +565,12 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 		}
 
 		/**
-		 * Builds the {@link ManagedTaskExecutor} instance with the provided configuration.
+		 * Builds the {@link SequentialTaskScheduler} instance with the provided configuration.
 		 *
-		 * @return a new instance of {@link ManagedTaskExecutor}
+		 * @return a new instance of {@link SequentialTaskScheduler}
 		 */
-		public ManagedTaskExecutor build() {
-			return new ManagedTaskExecutor(this);
+		public SequentialTaskScheduler build() {
+			return new SequentialTaskScheduler(this);
 		}
 
 		/**
