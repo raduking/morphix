@@ -193,6 +193,7 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 
 	/**
 	 * Executes immediately if idle, otherwise replaces the next task.
+	 * <p>
 	 * Accepted waiting tasks may subsequently be replaced or discarded.
 	 *
 	 * @param task the task to execute
