@@ -21,7 +21,6 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.IntConsumer;
 
 import org.morphix.async.Futures;
 import org.morphix.lang.Nullables;
@@ -101,7 +100,6 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	private final Retry taskCancelRetry;
 
 	private final Duration terminationTimeout;
-	private final IntConsumer remainingTasks;
 
 	/**
 	 * The future of the next task, while its delay has not been processed, guarded by {@link #lock}.
@@ -143,7 +141,6 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 		this.interruptOnCancel = builder.interruptOnCancel;
 		this.taskCancelRetry = Nullables.nonNullOrDefault(builder.taskCancelRetry, Retry::noRetry);
 		this.terminationTimeout = builder.terminationTimeout;
-		this.remainingTasks = builder.remainingTasks;
 	}
 
 	/**
@@ -536,7 +533,7 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 
 	/**
 	 * Closes the refresh scheduler by attempting to cancel any currently scheduled task. If cancellation fails, it forces a
-	 * shutdown of the scheduler and logs remaining tasks count.
+	 * shutdown of the scheduler.
 	 *
 	 * @param cancelled whether the scheduled task was successfully cancelled
 	 */
@@ -546,9 +543,7 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 		if (canceled) {
 			executor.shutdown();
 		} else {
-			var remaining = executor.shutdownNow();
-			int count = null == remaining ? 0 : remaining.size();
-			remainingTasks.accept(count);
+			executor.shutdownNow();
 			if (!terminationTimeout.isZero() && !locked(() -> runningThread == Thread.currentThread())) {
 				executor.awaitTermination(terminationTimeout.toMillis(), TimeUnit.MILLISECONDS);
 			}
@@ -573,9 +568,6 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 		private Retry taskCancelRetry;
 
 		private Duration terminationTimeout = Duration.ZERO;
-		private IntConsumer remainingTasks = count -> {
-			// empty
-		};
 
 		/**
 		 * Whether to interrupt the running task on disable or close. Optional, defaults to false.
@@ -635,10 +627,6 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 			return this;
 		}
 
-		Builder remainingTasks(final IntConsumer consumer) {
-			this.remainingTasks = Objects.requireNonNull(consumer);
-			return this;
-		}
 
 		/**
 		 * Sets whether to interrupt the task thread when canceling.
