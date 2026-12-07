@@ -21,6 +21,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.IntConsumer;
 
 import org.morphix.async.Futures;
 import org.morphix.lang.Nullables;
@@ -99,6 +100,10 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 */
 	private final Retry taskCancelRetry;
 
+	private final Duration terminationTimeout;
+	private final IntConsumer remainingTasks;
+
+
 	/**
 	 * The future of the next task, while its delay has not been processed, guarded by {@link #lock}.
 	 */
@@ -138,6 +143,8 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 		this.scheduler = builder.scheduler;
 		this.interruptOnCancel = builder.interruptOnCancel;
 		this.taskCancelRetry = Nullables.nonNullOrDefault(builder.taskCancelRetry, Retry::noRetry);
+		this.terminationTimeout = builder.terminationTimeout;
+		this.remainingTasks = builder.remainingTasks;
 	}
 
 	/**
@@ -166,6 +173,33 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 			state = State.ENABLED;
 			return true;
 		});
+	}
+
+	/**
+	 * Enables execution and atomically claims the initial task when idle. If execution is
+	 * still owned by an earlier activation, retains a continuation instead. The running
+	 * task may replace that continuation with its normal next submission.
+	 *
+	 * @param initialTask the task to execute when idle
+	 * @param continuation the task to execute when the previous owner releases execution
+	 * @return true if newly enabled
+	 */
+	boolean enable(final Runnable initialTask, final Runnable continuation) {
+		Objects.requireNonNull(initialTask, "initialTask must not be null");
+		Objects.requireNonNull(continuation, "continuation must not be null");
+		Runnable execution = locked(() -> {
+			if (!enable()) {
+				return null;
+			}
+			nextTask = null == runningThread ? initialTask : continuation;
+			Runnable current = startNextTask();
+			return () -> runTasks(current);
+		});
+		if (null == execution) {
+			return false;
+		}
+		execution.run();
+		return true;
 	}
 
 	/**
@@ -259,11 +293,18 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 			long version = scheduleVersion + 1;
 			ScheduledFuture<?> future = scheduler.unwrap()
 					.schedule(() -> execute(version), delay.toNanos(), TimeUnit.NANOSECONDS);
+			if (State.ENABLED != state || scheduleVersion + 1 != version) {
+				return () -> cancel(future);
+			}
 			ScheduledFuture<?> previous = detachScheduledTask();
 			scheduleVersion = version;
 			scheduledTask = future;
 			nextTask = task;
-			return () -> cancel(previous);
+			return () -> {
+				if (previous != future) {
+					cancel(previous);
+				}
+			};
 		});
 		if (null == afterSchedule) {
 			return false;
@@ -350,6 +391,7 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 	 */
 	private ScheduledFuture<?> detachScheduledTask() {
 		ScheduledFuture<?> previous = scheduledTask;
+		++scheduleVersion;
 		scheduledTask = null;
 		return previous;
 	}
@@ -491,7 +533,11 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 				if (canceled) {
 					executor.shutdown();
 				} else {
-					executor.shutdownNow();
+					int count = executor.shutdownNow().size();
+					remainingTasks.accept(count);
+					if (!terminationTimeout.isZero() && !locked(() -> runningThread == Thread.currentThread())) {
+						executor.awaitTermination(terminationTimeout.toMillis(), TimeUnit.MILLISECONDS);
+					}
 				}
 			});
 		} catch (RuntimeException e) {
@@ -517,6 +563,9 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 		 * Retry strategy for scheduled task cancellation. Optional, defaults to no retry.
 		 */
 		private Retry taskCancelRetry;
+
+		private Duration terminationTimeout = Duration.ZERO;
+		private IntConsumer remainingTasks = count -> { };
 
 		/**
 		 * Whether to interrupt the running task on disable or close. Optional, defaults to false.
@@ -558,6 +607,26 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 		 */
 		public Builder taskCancelRetry(final Retry taskCancelRetry) {
 			this.taskCancelRetry = taskCancelRetry;
+			return this;
+		}
+
+		/**
+		 * Configures the optional wait after forced scheduler shutdown.
+		 *
+		 * @param timeout nonnegative timeout
+		 * @return this builder
+		 */
+		public Builder terminationTimeout(final Duration timeout) {
+			Objects.requireNonNull(timeout, "timeout must not be null");
+			if (timeout.isNegative()) {
+				throw new IllegalArgumentException("terminationTimeout must be greater than or equal to zero");
+			}
+			this.terminationTimeout = timeout;
+			return this;
+		}
+
+		Builder remainingTasks(final IntConsumer consumer) {
+			this.remainingTasks = Objects.requireNonNull(consumer);
 			return this;
 		}
 
