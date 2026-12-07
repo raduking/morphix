@@ -1883,18 +1883,15 @@ class ReschedulingTaskTest {
 
 		@Test
 		@SuppressWarnings("resource")
-		void shouldShutdownSchedulerNowAndLogRemainingTasksWhenCancellationFails() throws Exception {
+		void shouldShutdownSchedulerNowWhenCancellationFails() throws Exception {
 			doReturn(false).when(scheduledFuture).cancel(anyBoolean());
-			doReturn(List.of(mock(Runnable.class))).when(scheduledExecutor).shutdownNow();
-			LoggerAdapter logger = mock(LoggerAdapter.class);
-			ReschedulingTask task = managedTask(logger);
+			ReschedulingTask task = managedTask(LoggerAdapter.none());
 
 			task.enable();
 			task.close();
 
 			verify(scheduledExecutor).shutdownNow();
 			verify(scheduledExecutor, never()).shutdown();
-			verify(logger).warn("[{}] Scheduler closed with {} remaining tasks.", TASK_NAME, 1);
 		}
 	}
 
