@@ -38,15 +38,12 @@ import org.morphix.reflection.Constructors;
  * ensure that only one instance of the task is scheduled at any time. The scheduling is done after the current task
  * execution finishes, so if the task takes longer than the delay, it will not cause overlapping executions.
  * <p>
- * Enabling the task will start the task execution on the same thread that called {@link #enable()} and rescheduling
- * will be done on a separate thread managed by the provided {@link ScheduledExecutorService}. If a refresh is already
- * running, enabling permits it to reschedule rather than starting another refresh. Disabling it will stop any future
- * executions and cancel any currently scheduled task. The task also provides a close method to clean up resources when
- * it is no longer needed.
+ * Enabling submits the initial execution to the scheduler with zero delay and returns without waiting for the refresh.
+ * Subsequent executions use the same scheduler. Disabling discards pending executions. Re-enabling while a refresh
+ * is running does not overlap executions. Closing releases managed resources.
  * <p>
  * Whether the task is enabled and whether a scheduler future is still pending are separate concerns. The task may be
- * enabled with no pending future while the initial refresh runs on the thread that called {@link #enable()}, or while a
- * scheduled refresh is running.
+ * enabled with no pending future while a refresh is running.
  * <p>
  * Useful for token refreshers, cache refreshers, heart-beat mechanisms, etc.
  *
@@ -267,14 +264,11 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @throws IllegalStateException if the task has been closed
 	 */
 	public boolean enable() {
-		return executor.enable(() -> {
+		boolean enabled = executor.enableAndSchedule(this::execute);
+		if (enabled) {
 			logger.debug("[{}] Enabling rescheduling task.", name);
-			if (executor.isEnabled()) {
-				execute();
-			} else {
-				logger.debug("[{}] Scheduler is disabled, skipping execution.", name);
-			}
-		}, this::scheduleNext);
+		}
+		return enabled;
 	}
 
 	/**
