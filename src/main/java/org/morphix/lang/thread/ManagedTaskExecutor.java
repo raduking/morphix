@@ -544,7 +544,7 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 			executor.shutdown();
 		} else {
 			executor.shutdownNow();
-			if (!terminationTimeout.isZero() && !locked(() -> runningThread == Thread.currentThread())) {
+			if (!terminationTimeout.isZero() && !locked(() -> Threads.isCurrent(runningThread)).booleanValue()) {
 				executor.awaitTermination(terminationTimeout.toMillis(), TimeUnit.MILLISECONDS);
 			}
 		}

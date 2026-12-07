@@ -642,6 +642,16 @@ public class Threads {
 	}
 
 	/**
+	 * Checks if the given thread is the current thread.
+	 *
+	 * @param thread the thread to check
+	 * @return true if the given thread is the current thread, false otherwise
+	 */
+	public static boolean isCurrent(final Thread thread) {
+		return Thread.currentThread() == thread;
+	}
+
+	/**
 	 * Returns a shared virtual thread per task executor service. This executor can be used for executing tasks in virtual
 	 * threads without creating a new executor each time. It is a singleton and will be shared across the application.
 	 * <p>

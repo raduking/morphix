@@ -358,7 +358,7 @@ class ManagedTaskExecutorTest {
 	@Test
 	@Timeout(10)
 	@SuppressWarnings("resource")
-	void shouldRetainDelayedTaskUntilRunningTaskFinishes() throws Exception {
+	void shouldRetainDelayedTaskUntilRunningTaskFinishes() {
 		try (var scheduler = new ScheduledThreadPoolExecutor(1);
 				ManagedTaskExecutor executor = ManagedTaskExecutor.builder()
 						.scheduler(ScopedResource.unmanaged(scheduler))
@@ -684,6 +684,7 @@ class ManagedTaskExecutorTest {
 	}
 
 	@Test
+	@SuppressWarnings("resource")
 	void shouldExecuteUsingExecutorInterface() {
 		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
 			Executor standardExecutor = executor;
@@ -698,6 +699,7 @@ class ManagedTaskExecutorTest {
 	}
 
 	@Test
+	@SuppressWarnings("resource")
 	void shouldThrowRejectedExecutionExceptionUsingExecutorInterface() {
 		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
 			Executor standardExecutor = executor;
