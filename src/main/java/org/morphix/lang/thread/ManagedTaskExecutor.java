@@ -14,6 +14,8 @@ package org.morphix.lang.thread;
 
 import java.time.Duration;
 import java.util.Objects;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -39,7 +41,7 @@ import org.morphix.reflection.Constructors;
  *
  * @author Radu Sebastian LAZIN
  */
-public class ManagedTaskExecutor implements Lockable, AutoCloseable {
+public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 
 	/**
 	 * Executor lifecycle.
@@ -191,11 +193,26 @@ public class ManagedTaskExecutor implements Lockable, AutoCloseable {
 
 	/**
 	 * Executes immediately if idle, otherwise replaces the next task.
+	 * Accepted waiting tasks may subsequently be replaced or discarded.
+	 *
+	 * @param task the task to execute
+	 * @throws RejectedExecutionException if disabled or closed
+	 * @see Executor#execute(Runnable)
+	 */
+	@Override
+	public void execute(final Runnable task) {
+		if (!tryExecute(task)) {
+			throw new RejectedExecutionException("Task executor is disabled or closed");
+		}
+	}
+
+	/**
+	 * Executes immediately if idle, otherwise replaces the next task.
 	 *
 	 * @param task the task to execute
 	 * @return true if accepted, false if disabled or closed
 	 */
-	public boolean execute(final Runnable task) {
+	public boolean tryExecute(final Runnable task) {
 		Objects.requireNonNull(task, "task must not be null");
 		Runnable execution = locked(() -> {
 			if (State.ENABLED != state) {
