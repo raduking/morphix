@@ -25,8 +25,10 @@ import static org.mockito.Mockito.when;
 
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -76,7 +78,7 @@ class ManagedTaskExecutorTest {
 			Thread caller = Thread.currentThread();
 			executor.enable();
 
-			assertThat(executor.execute(() -> {
+			assertThat(executor.tryExecute(() -> {
 				assertThat(Thread.currentThread(), is(caller));
 				assertThat(executor.isRunning(), is(true));
 			}), is(true));
@@ -89,11 +91,11 @@ class ManagedTaskExecutorTest {
 		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
 			Runnable task = mock(Runnable.class);
 
-			assertThat(executor.execute(task), is(false));
+			assertThat(executor.tryExecute(task), is(false));
 
 			executor.close();
 
-			assertThat(executor.execute(task), is(false));
+			assertThat(executor.tryExecute(task), is(false));
 			verify(task, never()).run();
 			assertThat(executor.isClosed(), is(true));
 			assertThat(executor.disable(), is(false));
@@ -106,11 +108,11 @@ class ManagedTaskExecutorTest {
 		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
 			executor.enable();
 
-			assertThrows(IllegalStateException.class, () -> executor.execute(() -> {
+			assertThrows(IllegalStateException.class, () -> executor.tryExecute(() -> {
 				throw new IllegalStateException(TEST_EXCEPTION_MESSAGE);
 			}));
 			assertThat(executor.isRunning(), is(false));
-			assertThat(executor.execute(Runnables.doNothing()), is(true));
+			assertThat(executor.tryExecute(Runnables.doNothing()), is(true));
 		}
 	}
 
@@ -124,7 +126,7 @@ class ManagedTaskExecutorTest {
 				var workers = Executors.newVirtualThreadPerTaskExecutor()) {
 			executor.enable();
 			try {
-				Future<Boolean> first = workers.submit(() -> executor.execute(() -> {
+				Future<Boolean> first = workers.submit(() -> executor.tryExecute(() -> {
 					started.countDown();
 					await(finish);
 				}));
@@ -133,7 +135,7 @@ class ManagedTaskExecutorTest {
 				assertThat(executor.disable(), is(true));
 				assertThat(executor.isRunning(), is(true));
 				assertThat(executor.enable(), is(true));
-				assertThat(executor.execute(next), is(true));
+				assertThat(executor.tryExecute(next), is(true));
 				assertThat(executor.isPending(), is(true));
 				verify(next, never()).run();
 
@@ -161,14 +163,14 @@ class ManagedTaskExecutorTest {
 				var workers = Executors.newVirtualThreadPerTaskExecutor()) {
 			executor.enable();
 			try {
-				Future<Boolean> first = workers.submit(() -> executor.execute(() -> {
+				Future<Boolean> first = workers.submit(() -> executor.tryExecute(() -> {
 					started.countDown();
 					await(finish);
 				}));
 				assertThat(started.await(5, TimeUnit.SECONDS), is(true));
 
-				assertThat(executor.execute(replaced), is(true));
-				assertThat(executor.execute(latest), is(true));
+				assertThat(executor.tryExecute(replaced), is(true));
+				assertThat(executor.tryExecute(latest), is(true));
 				assertThat(executor.isPending(), is(true));
 				verify(replaced, never()).run();
 				verify(latest, never()).run();
@@ -193,8 +195,8 @@ class ManagedTaskExecutorTest {
 			Runnable pending = mock(Runnable.class);
 			executor.enable();
 
-			assertThat(executor.execute(() -> {
-				assertThat(executor.execute(() -> {
+			assertThat(executor.tryExecute(() -> {
+				assertThat(executor.tryExecute(() -> {
 					assertThat(Thread.currentThread(), is(caller));
 					assertThat(executor.isRunning(), is(true));
 					assertThat(executor.isPending(), is(false));
@@ -214,8 +216,8 @@ class ManagedTaskExecutorTest {
 			Runnable pending = mock(Runnable.class);
 			executor.enable();
 
-			executor.execute(() -> {
-				assertThat(executor.execute(pending), is(true));
+			executor.tryExecute(() -> {
+				assertThat(executor.tryExecute(pending), is(true));
 				assertThat(executor.disable(), is(true));
 				assertThat(executor.isPending(), is(false));
 				assertThat(executor.isRunning(), is(true));
@@ -233,8 +235,8 @@ class ManagedTaskExecutorTest {
 			Runnable pending = mock(Runnable.class);
 			executor.enable();
 
-			executor.execute(() -> {
-				assertThat(executor.execute(pending), is(true));
+			executor.tryExecute(() -> {
+				assertThat(executor.tryExecute(pending), is(true));
 				executor.close();
 				assertThat(executor.isPending(), is(false));
 				assertThat(executor.isRunning(), is(true));
@@ -253,15 +255,15 @@ class ManagedTaskExecutorTest {
 			IllegalStateException failure = new IllegalStateException(TEST_EXCEPTION_MESSAGE);
 			executor.enable();
 
-			assertThat(assertThrows(IllegalStateException.class, () -> executor.execute(() -> {
-				assertThat(executor.execute(pending), is(true));
+			assertThat(assertThrows(IllegalStateException.class, () -> executor.tryExecute(() -> {
+				assertThat(executor.tryExecute(pending), is(true));
 				throw failure;
 			})), is(failure));
 
 			verify(pending, never()).run();
 			assertThat(executor.isRunning(), is(false));
 			assertThat(executor.isPending(), is(false));
-			assertThat(executor.execute(Runnables.doNothing()), is(true));
+			assertThat(executor.tryExecute(Runnables.doNothing()), is(true));
 		}
 	}
 
@@ -270,7 +272,7 @@ class ManagedTaskExecutorTest {
 		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
 			executor.enable();
 
-			assertThat(executor.execute(() -> {
+			assertThat(executor.tryExecute(() -> {
 				executor.close();
 				assertThat(executor.isClosed(), is(true));
 				assertThat(executor.isRunning(), is(true));
@@ -364,7 +366,7 @@ class ManagedTaskExecutorTest {
 			Runnable next = mock(Runnable.class);
 			executor.enable();
 
-			executor.execute(() -> {
+			executor.tryExecute(() -> {
 				assertThat(executor.schedule(next, Duration.ZERO), is(true));
 				try {
 					scheduler.submit(Runnables.doNothing()).get(5, TimeUnit.SECONDS);
@@ -414,7 +416,7 @@ class ManagedTaskExecutorTest {
 			executor.enable();
 
 			assertThat(executor.schedule(replaced, Duration.ofDays(1)), is(true));
-			assertThat(executor.execute(latest), is(true));
+			assertThat(executor.tryExecute(latest), is(true));
 
 			verify(replaced, never()).run();
 			verify(latest).run();
@@ -434,8 +436,8 @@ class ManagedTaskExecutorTest {
 			Runnable latest = mock(Runnable.class);
 			executor.enable();
 
-			executor.execute(() -> {
-				assertThat(executor.execute(replaced), is(true));
+			executor.tryExecute(() -> {
+				assertThat(executor.tryExecute(replaced), is(true));
 				assertThat(executor.schedule(latest, Duration.ofDays(1)), is(true));
 			});
 
@@ -479,7 +481,7 @@ class ManagedTaskExecutorTest {
 				var workers = Executors.newVirtualThreadPerTaskExecutor()) {
 			executor.enable();
 			try {
-				Future<Boolean> execution = workers.submit(() -> executor.execute(() -> {
+				Future<Boolean> execution = workers.submit(() -> executor.tryExecute(() -> {
 					started.countDown();
 					try {
 						finish.await();
@@ -678,6 +680,35 @@ class ManagedTaskExecutorTest {
 			verify(future).cancel(false);
 			verify(scheduler).shutdown();
 			verify(scheduler, never()).shutdownNow();
+		}
+	}
+
+	@Test
+	void shouldExecuteUsingExecutorInterface() {
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
+			Executor standardExecutor = executor;
+			Runnable task = mock(Runnable.class);
+			executor.enable();
+
+			standardExecutor.execute(task);
+
+			verify(task).run();
+			assertThat(executor.isRunning(), is(false));
+		}
+	}
+
+	@Test
+	void shouldThrowRejectedExecutionExceptionUsingExecutorInterface() {
+		try (ManagedTaskExecutor executor = ManagedTaskExecutor.builder().build()) {
+			Executor standardExecutor = executor;
+			Runnable task = mock(Runnable.class);
+
+			assertThrows(RejectedExecutionException.class, () -> standardExecutor.execute(task));
+
+			executor.close();
+
+			assertThrows(RejectedExecutionException.class, () -> standardExecutor.execute(task));
+			verify(task, never()).run();
 		}
 	}
 
