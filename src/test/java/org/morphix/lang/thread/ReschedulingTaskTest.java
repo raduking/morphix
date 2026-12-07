@@ -1177,7 +1177,6 @@ class ReschedulingTaskTest {
 			verify(mockFuture).cancel(anyBoolean());
 		}
 
-
 		@Test
 		@SuppressWarnings("resource")
 		void shouldNotCancelTaskIfEnabledBackAfterDisabled() throws Exception {
@@ -1520,7 +1519,6 @@ class ReschedulingTaskTest {
 			verify(logger, timeout(1000)).debug("[{}] Task was disabled during scheduling.", TASK_NAME);
 			verify(logger, timeout(1000)).debug(startsWith("[{}] Cancelling orphaned task."), eq(TASK_NAME));
 		}
-
 
 		@Test
 		@SuppressWarnings("resource")

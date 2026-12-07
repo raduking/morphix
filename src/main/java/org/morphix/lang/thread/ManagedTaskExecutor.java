@@ -627,7 +627,6 @@ public class ManagedTaskExecutor implements Executor, Lockable, AutoCloseable {
 			return this;
 		}
 
-
 		/**
 		 * Sets whether to interrupt the task thread when canceling.
 		 *
