@@ -350,8 +350,8 @@ public class ReschedulingTask implements AutoCloseable {
 	}
 
 	/**
-	 * Attempts to cancel the currently scheduled task while disabled or closed. Reads the future before checking the
-	 * state, so a concurrent enable cannot cause this cancellation to detach a newly published future.
+	 * Attempts to cancel the currently scheduled task while disabled or closed. Reads the future before checking the state,
+	 * so a concurrent enable cannot cause this cancellation to detach a newly published future.
 	 *
 	 * @return true if cancellation succeeded or no cancellation was necessary, false if cancellation failed
 	 */
