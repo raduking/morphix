@@ -825,7 +825,7 @@ class ReschedulingTaskTest {
 
 				@Override
 				public boolean awaitTermination(final long timeout, final TimeUnit unit) throws InterruptedException {
-					// Allow the test to escape a worker waiting for its own termination on failure.
+					// allow the test to escape a worker waiting for its own termination on failure
 					if (Thread.currentThread() == refreshThread.get()) {
 						if (0 == cleanup.getCount()) {
 							throw new IllegalStateException("Self-close deadlock cleanup");
@@ -1779,7 +1779,7 @@ class ReschedulingTaskTest {
 					Future<Boolean> enabling = workers.submit(task::enable);
 					assertThat(firstSchedulingStarted.await(5, TimeUnit.SECONDS), is(true));
 
-					// Complete the callback and its successor submission before the original future is published.
+					// complete the callback and its successor submission before the original future is published
 					workers.submit(callback.get()).get(5, TimeUnit.SECONDS);
 					assertThat(executions.get(), is(2));
 					assertThat(task.isScheduled(), is(true));
@@ -1865,7 +1865,7 @@ class ReschedulingTaskTest {
 					assertThat(disablingStarted.await(5, TimeUnit.SECONDS), is(true));
 					assertThat(task.isDisabled(), is(true));
 
-					// Complete the new activation before the earlier disable detaches its future.
+					// complete the new activation before the earlier disable detaches its future
 					Future<Boolean> enabling = workers.submit(task::enable);
 					assertThat(enabling.get(5, TimeUnit.SECONDS), is(true));
 					assertThat(task.isScheduled(), is(true));
