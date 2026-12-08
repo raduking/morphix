@@ -316,8 +316,8 @@ public class ReschedulingTask implements AutoCloseable {
 	private final AtomicLong state = new AtomicLong(State.DISABLED.encode(0));
 
 	/**
-	 * Immutable snapshot of the tracked future. Each update uses a distinct snapshot, including when the future is null,
-	 * so reference comparisons detect intervening publication and detachment.
+	 * Immutable snapshot of the tracked future. Each update uses a distinct snapshot, including when the future is null, so
+	 * reference comparisons detect intervening publication and detachment.
 	 *
 	 * @param future the tracked future, or null when no future is tracked
 	 */
