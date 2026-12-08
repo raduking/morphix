@@ -335,8 +335,10 @@ public class ReschedulingTask implements AutoCloseable {
 
 	/**
 	 * Closes the refresh scheduler by attempting to cancel any currently scheduled task. If cancellation fails, it forces a
-	 * shutdown of the scheduler and logs remaining tasks count. When called by the refresh itself, shutdown does not
-	 * wait for termination because the refresh must return before the scheduler can terminate.
+	 * shutdown of the scheduler and logs remaining tasks count.
+	 * <p>
+	 * When called by the refresh itself, shutdown does not wait for termination because the refresh must return before the
+	 * scheduler can terminate.
 	 *
 	 * @param cancelled whether the scheduled task was successfully cancelled
 	 */
