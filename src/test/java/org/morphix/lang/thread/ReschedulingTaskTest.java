@@ -1750,6 +1750,45 @@ class ReschedulingTaskTest {
 
 		@Test
 		@SuppressWarnings("resource")
+		void shouldIgnoreObsoleteCallbackAfterReenableWhenCancellationFails() throws Exception {
+			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
+			ScheduledFuture<?> firstFuture = mock(ScheduledFuture.class);
+			ScheduledFuture<?> nextFuture = mock(ScheduledFuture.class);
+			AtomicReference<Runnable> obsoleteCallback = new AtomicReference<>();
+			doAnswer(invocation -> {
+				obsoleteCallback.set(invocation.getArgument(0));
+				return firstFuture;
+			}).doReturn(nextFuture).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+			doReturn(false).when(firstFuture).cancel(anyBoolean());
+			doReturn(true).when(nextFuture).cancel(anyBoolean());
+
+			AtomicInteger executions = new AtomicInteger();
+			try (ReschedulingTask task = ReschedulingTask.builder()
+					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
+					.task(executions::incrementAndGet)
+					.nextDelay(DELAY)
+					.build()) {
+				assertThat(task.enable(), is(true));
+				assertThat(task.disable(), is(true));
+				verify(firstFuture).cancel(anyBoolean());
+
+				assertThat(task.enable(), is(true));
+				assertThat(executions.get(), is(2));
+				assertThat(task.isScheduled(), is(true));
+
+				// Cancellation failed, so the callback from the previous activation may still run.
+				obsoleteCallback.get().run();
+
+				assertThat(executions.get(), is(2));
+				assertThat(task.isEnabled(), is(true));
+				assertThat(task.isScheduled(), is(true));
+				verify(scheduledExecutor, times(2)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+				verify(nextFuture, never()).cancel(anyBoolean());
+			}
+		}
+
+		@Test
+		@SuppressWarnings("resource")
 		void shouldPreserveNewerFutureWhenCallbackRunsBeforePublication() throws Exception {
 			CountDownLatch firstSchedulingStarted = new CountDownLatch(1);
 			CountDownLatch finishFirstScheduling = new CountDownLatch(1);
