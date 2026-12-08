@@ -46,6 +46,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -808,6 +809,63 @@ class ReschedulingTaskTest {
 			assertThat(scheduledExecutor.isShutdown(), is(false));
 
 			scheduledExecutor.shutdownNow();
+		}
+
+		@Test
+		@SuppressWarnings("resource")
+		void shouldCloseManagedSchedulerFromItsOwnRefresh() throws Exception {
+			AtomicReference<ReschedulingTask> taskReference = new AtomicReference<>();
+			AtomicReference<Thread> refreshThread = new AtomicReference<>();
+			AtomicInteger executions = new AtomicInteger();
+			CountDownLatch closeStarted = new CountDownLatch(1);
+			CountDownLatch closeReturned = new CountDownLatch(1);
+			CountDownLatch cleanup = new CountDownLatch(1);
+
+			ScheduledThreadPoolExecutor scheduledExecutor = new ScheduledThreadPoolExecutor(1) {
+
+				@Override
+				public boolean awaitTermination(final long timeout, final TimeUnit unit) throws InterruptedException {
+					// allow the test to escape a worker waiting for its own termination on failure
+					if (Thread.currentThread() == refreshThread.get()) {
+						if (0 == cleanup.getCount()) {
+							throw new IllegalStateException("Self-close deadlock cleanup");
+						}
+						return super.awaitTermination(Math.min(unit.toNanos(timeout), TimeUnit.MILLISECONDS.toNanos(100)),
+								TimeUnit.NANOSECONDS);
+					}
+					return super.awaitTermination(timeout, unit);
+				}
+			};
+
+			ReschedulingTask task = ReschedulingTask.builder()
+					.scheduler(ScopedResource.managed(scheduledExecutor))
+					.task(() -> {
+						if (2 == executions.incrementAndGet()) {
+							refreshThread.set(Thread.currentThread());
+							closeStarted.countDown();
+							assertDoesNotThrow(() -> taskReference.get().close());
+							closeReturned.countDown();
+						}
+					})
+					.nextDelay(DELAY)
+					.minDelay(DELAY)
+					.build();
+			taskReference.set(task);
+
+			try {
+				assertThat(task.enable(), is(true));
+				assertThat(closeStarted.await(5, TimeUnit.SECONDS), is(true));
+				assertThat(closeReturned.await(2, TimeUnit.SECONDS), is(true));
+				assertThat(scheduledExecutor.awaitTermination(5, TimeUnit.SECONDS), is(true));
+				assertThat(task.isDisabled(), is(true));
+				assertThat(task.isNotScheduled(), is(true));
+				assertThat(executions.get(), is(2));
+			} finally {
+				cleanup.countDown();
+				scheduledExecutor.shutdownNow();
+				assertThat(scheduledExecutor.awaitTermination(5, TimeUnit.SECONDS), is(true));
+				task.close();
+			}
 		}
 
 		@Test
@@ -1721,7 +1779,7 @@ class ReschedulingTaskTest {
 					Future<Boolean> enabling = workers.submit(task::enable);
 					assertThat(firstSchedulingStarted.await(5, TimeUnit.SECONDS), is(true));
 
-					// Complete the callback and its successor submission before the original future is published.
+					// complete the callback and its successor submission before the original future is published
 					workers.submit(callback.get()).get(5, TimeUnit.SECONDS);
 					assertThat(executions.get(), is(2));
 					assertThat(task.isScheduled(), is(true));
@@ -1807,7 +1865,7 @@ class ReschedulingTaskTest {
 					assertThat(disablingStarted.await(5, TimeUnit.SECONDS), is(true));
 					assertThat(task.isDisabled(), is(true));
 
-					// Complete the new activation before the earlier disable detaches its future.
+					// complete the new activation before the earlier disable detaches its future
 					Future<Boolean> enabling = workers.submit(task::enable);
 					assertThat(enabling.get(5, TimeUnit.SECONDS), is(true));
 					assertThat(task.isScheduled(), is(true));
