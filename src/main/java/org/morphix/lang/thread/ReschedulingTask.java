@@ -316,9 +316,18 @@ public class ReschedulingTask implements AutoCloseable {
 	private final AtomicLong state = new AtomicLong(State.DISABLED.encode(0));
 
 	/**
-	 * Atomic reference to the currently scheduled task. This allows for safe cancellation and rescheduling across threads.
+	 * Immutable snapshot of the tracked future. Each update uses a distinct snapshot, including when the future is null, so
+	 * reference comparisons detect intervening publication and detachment.
+	 *
+	 * @param future the tracked future, or null when no future is tracked
 	 */
-	private final AtomicReference<ScheduledFuture<?>> scheduledTask = new AtomicReference<>();
+	private record ScheduledTask(ScheduledFuture<?> future) {
+	}
+
+	/**
+	 * Atomic reference to the current scheduling snapshot. Snapshot identity prevents the ABA (A-B-A) publication race.
+	 */
+	private final AtomicReference<ScheduledTask> scheduledTask = new AtomicReference<>(new ScheduledTask(null));
 
 	/**
 	 * Thread executing the refresh, used to avoid waiting for its own termination when closing.
@@ -421,14 +430,14 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if cancellation succeeded or no cancellation was necessary, false if cancellation failed
 	 */
 	private boolean cancelScheduledTask() {
-		ScheduledFuture<?> taskToCancel;
+		ScheduledTask taskToCancel;
 		do {
 			taskToCancel = scheduledTask.get();
-			if (null == taskToCancel || isEnabled()) {
+			if (null == taskToCancel.future() || isEnabled()) {
 				return true;
 			}
-		} while (!scheduledTask.compareAndSet(taskToCancel, null));
-		return cancel(taskToCancel);
+		} while (!scheduledTask.compareAndSet(taskToCancel, new ScheduledTask(null)));
+		return cancel(taskToCancel.future());
 	}
 
 	/**
@@ -461,7 +470,7 @@ public class ReschedulingTask implements AutoCloseable {
 			return;
 		}
 		runningThread = Thread.currentThread();
-		ScheduledFuture<?> tracked = scheduledTask.get();
+		ScheduledTask tracked = scheduledTask.get();
 		try {
 			if (ExecutionWrapper.EMPTY != executionWrapper) {
 				executionWrapper.execute(refreshTask);
@@ -472,7 +481,9 @@ public class ReschedulingTask implements AutoCloseable {
 			logger.error("[{}] Error during task execution.", name, e);
 		} finally {
 			// the refresh has finished, even though its scheduler future is not done yet
-			scheduledTask.compareAndSet(tracked, null);
+			if (null != tracked.future()) {
+				scheduledTask.compareAndSet(tracked, new ScheduledTask(null));
+			}
 			runningThread = null;
 			State previousState = State.of(state.getAndUpdate(State::finish));
 			if (State.ENABLED_RUNNING == previousState) {
@@ -506,8 +517,8 @@ public class ReschedulingTask implements AutoCloseable {
 	/**
 	 * Schedules the next execution based on the delay provided by the {@link #nextDelaySupplier}.
 	 * <p>
-	 * Publishes the future only if the observed reference is unchanged, so an earlier scheduling operation cannot overwrite
-	 * a different future published while it was scheduling.
+	 * Publishes the future only if the observed snapshot is unchanged, so an earlier scheduling operation cannot overwrite
+	 * a newer publication even if its future has already been detached.
 	 */
 	@SuppressWarnings("resource")
 	private void scheduleNext() {
@@ -519,7 +530,7 @@ public class ReschedulingTask implements AutoCloseable {
 		Duration delay = Comparables.max(nextDelaySupplier.get(), minDelay);
 		logger.debug("[{}] Scheduling next execution in {}ms.", name, delay.toMillis());
 		ScheduledExecutorService executor = scheduler.unwrap();
-		ScheduledFuture<?> previous = scheduledTask.get();
+		ScheduledTask previous = scheduledTask.get();
 		long generation = State.generation(current);
 		ScheduledFuture<?> newTask = executor.schedule(() -> execute(generation), delay.toMillis(), TimeUnit.MILLISECONDS);
 		if (isDisabled()) {
@@ -532,40 +543,41 @@ public class ReschedulingTask implements AutoCloseable {
 	}
 
 	/**
-	 * Publishes the scheduled future if the previously observed reference has not changed.
+	 * Publishes the scheduled future if the previously observed snapshot has not changed.
 	 *
-	 * @param previous the future observed before scheduling
+	 * @param previous the snapshot observed before scheduling
 	 * @param newTask the newly scheduled future
 	 */
-	private void publishScheduledTask(final ScheduledFuture<?> previous, final ScheduledFuture<?> newTask) {
-		ScheduledFuture<?> current = scheduledTask.compareAndExchange(previous, newTask);
+	private void publishScheduledTask(final ScheduledTask previous, final ScheduledFuture<?> newTask) {
+		ScheduledTask published = new ScheduledTask(newTask);
+		ScheduledTask current = scheduledTask.compareAndExchange(previous, published);
 		if (current != previous) {
-			if (current != newTask) {
+			if (current.future() != newTask) {
 				logger.debug("[{}] Another task was published during scheduling. Cancelling obsolete task.", name);
 				cancel(newTask);
 			}
 			return;
 		}
-		if (null != previous && previous != newTask) {
-			logger.debug("[{}] Replacing previously scheduled task with a new one: cancelling {}.", name, debugInfo(previous));
-			cancel(previous);
+		if (null != previous.future() && previous.future() != newTask) {
+			logger.debug("[{}] Replacing previously scheduled task with a new one: cancelling {}.", name, debugInfo(previous.future()));
+			cancel(previous.future());
 		}
-		cancelOrphanedTask(newTask);
+		cancelOrphanedTask(published);
 	}
 
 	/**
 	 * Detaches and cancels the newly published future if the task was disabled during scheduling.
 	 *
-	 * @param newTask the newly published future
+	 * @param published the newly published snapshot
 	 */
-	private void cancelOrphanedTask(final ScheduledFuture<?> newTask) {
+	private void cancelOrphanedTask(final ScheduledTask published) {
 		if (isEnabled()) {
 			return;
 		}
 		logger.debug("[{}] Task was disabled during scheduling.", name);
-		if (scheduledTask.compareAndSet(newTask, null)) {
+		if (scheduledTask.compareAndSet(published, new ScheduledTask(null))) {
 			logger.debug("[{}] Cancelling orphaned task.", name);
-			cancel(newTask);
+			cancel(published.future());
 		} else {
 			logger.debug("[{}] New task was already scheduled, cancelling not needed.", name);
 		}
@@ -646,11 +658,11 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if a task is scheduled and not done, false otherwise
 	 */
 	public boolean isScheduled() {
-		return isNotDone(scheduledTask.get());
+		return isNotDone(scheduledTask.get().future());
 	}
 
 	/**
-	 * Returns true if there is no pending scheduled execution ({@link #scheduledTask} is null or already done).
+	 * Returns true if there is no pending scheduled execution (the tracked future is null or already done).
 	 *
 	 * @return true if not scheduled, false if a future is still pending
 	 * @see #isScheduled()
