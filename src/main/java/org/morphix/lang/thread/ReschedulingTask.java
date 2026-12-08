@@ -310,8 +310,8 @@ public class ReschedulingTask implements AutoCloseable {
 	private final Duration terminationTimeout;
 
 	/**
-	 * Atomic lifecycle state and activation generation. Updating them together prevents an obsolete callback from
-	 * acquiring execution ownership after a disable and subsequent enable.
+	 * Atomic lifecycle state and activation generation. Updating them together prevents an obsolete callback from acquiring
+	 * execution ownership after a disable and subsequent enable.
 	 */
 	private final AtomicLong state = new AtomicLong(State.DISABLED.encode(0));
 
@@ -323,7 +323,7 @@ public class ReschedulingTask implements AutoCloseable {
 	/**
 	 * Thread executing the refresh, used to avoid waiting for its own termination when closing.
 	 */
-	private volatile Thread runningThread;
+	private Thread runningThread;
 
 	/**
 	 * Constructor with builder.
