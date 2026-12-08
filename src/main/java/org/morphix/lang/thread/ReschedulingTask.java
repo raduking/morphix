@@ -431,8 +431,9 @@ public class ReschedulingTask implements AutoCloseable {
 
 	/**
 	 * Schedules the next execution based on the delay provided by the {@link #nextDelaySupplier}.
-	 * Publishes the future only if the observed reference is unchanged, so an earlier scheduling operation cannot
-	 * overwrite a different future published while it was scheduling.
+	 * <p>
+	 * Publishes the future only if the observed reference is unchanged, so an earlier scheduling operation cannot overwrite
+	 * a different future published while it was scheduling.
 	 */
 	@SuppressWarnings("resource")
 	private void scheduleNext() {
