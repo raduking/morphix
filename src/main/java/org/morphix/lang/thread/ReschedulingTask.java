@@ -431,6 +431,9 @@ public class ReschedulingTask implements AutoCloseable {
 
 	/**
 	 * Schedules the next execution based on the delay provided by the {@link #nextDelaySupplier}.
+	 * <p>
+	 * Publishes the future only if the observed reference is unchanged, so an earlier scheduling operation cannot overwrite
+	 * a different future published while it was scheduling.
 	 */
 	@SuppressWarnings("resource")
 	private void scheduleNext() {
@@ -441,26 +444,54 @@ public class ReschedulingTask implements AutoCloseable {
 		Duration delay = Comparables.max(nextDelaySupplier.get(), minDelay);
 		logger.debug("[{}] Scheduling next execution in {}ms.", name, delay.toMillis());
 		ScheduledExecutorService executor = scheduler.unwrap();
+		ScheduledFuture<?> previous = scheduledTask.get();
 		ScheduledFuture<?> newTask = executor.schedule(this::execute, delay.toMillis(), TimeUnit.MILLISECONDS);
-		if (isEnabled()) {
-			logger.debug("[{}] Scheduled new task: {}.", name, debugInfo(newTask));
-			ScheduledFuture<?> previous = scheduledTask.getAndSet(newTask);
-			if (null != previous && previous != newTask) {
-				logger.debug("[{}] Replacing previously scheduled task with a new one: cancelling {}.", name, debugInfo(previous));
-				cancel(previous);
-			}
-			if (isDisabled()) {
-				logger.debug("[{}] Task was disabled during scheduling.", name);
-				if (scheduledTask.compareAndSet(newTask, null)) {
-					logger.debug("[{}] Cancelling orphaned task.", name);
-					cancel(newTask);
-				} else {
-					logger.debug("[{}] New task was already scheduled, cancelling not needed.", name);
-				}
-			}
-		} else {
+		if (isDisabled()) {
 			logger.debug("[{}] Task was disabled during scheduling. Cancelling immediate orphan.", name);
 			cancel(newTask);
+			return;
+		}
+		logger.debug("[{}] Scheduled new task: {}.", name, debugInfo(newTask));
+		publishScheduledTask(previous, newTask);
+	}
+
+	/**
+	 * Publishes the scheduled future if the previously observed reference has not changed.
+	 *
+	 * @param previous the future observed before scheduling
+	 * @param newTask the newly scheduled future
+	 */
+	private void publishScheduledTask(final ScheduledFuture<?> previous, final ScheduledFuture<?> newTask) {
+		ScheduledFuture<?> current = scheduledTask.compareAndExchange(previous, newTask);
+		if (current != previous) {
+			if (current != newTask) {
+				logger.debug("[{}] Another task was published during scheduling. Cancelling obsolete task.", name);
+				cancel(newTask);
+			}
+			return;
+		}
+		if (null != previous && previous != newTask) {
+			logger.debug("[{}] Replacing previously scheduled task with a new one: cancelling {}.", name, debugInfo(previous));
+			cancel(previous);
+		}
+		cancelOrphanedTask(newTask);
+	}
+
+	/**
+	 * Detaches and cancels the newly published future if the task was disabled during scheduling.
+	 *
+	 * @param newTask the newly published future
+	 */
+	private void cancelOrphanedTask(final ScheduledFuture<?> newTask) {
+		if (isEnabled()) {
+			return;
+		}
+		logger.debug("[{}] Task was disabled during scheduling.", name);
+		if (scheduledTask.compareAndSet(newTask, null)) {
+			logger.debug("[{}] Cancelling orphaned task.", name);
+			cancel(newTask);
+		} else {
+			logger.debug("[{}] New task was already scheduled, cancelling not needed.", name);
 		}
 	}
 
