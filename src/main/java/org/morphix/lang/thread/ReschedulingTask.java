@@ -270,6 +270,11 @@ public class ReschedulingTask implements AutoCloseable {
 	private final AtomicReference<ScheduledFuture<?>> scheduledTask = new AtomicReference<>();
 
 	/**
+	 * Thread executing the refresh, used to avoid waiting for its own termination when closing.
+	 */
+	private volatile Thread runningThread;
+
+	/**
 	 * Constructor with builder.
 	 *
 	 * @param builder the builder
@@ -330,20 +335,26 @@ public class ReschedulingTask implements AutoCloseable {
 
 	/**
 	 * Closes the refresh scheduler by attempting to cancel any currently scheduled task. If cancellation fails, it forces a
-	 * shutdown of the scheduler and logs remaining tasks count.
+	 * shutdown of the scheduler and logs remaining tasks count. When called by the refresh itself, shutdown does not
+	 * wait for termination because the refresh must return before the scheduler can terminate.
 	 *
 	 * @param cancelled whether the scheduled task was successfully cancelled
 	 */
 	@SuppressWarnings("resource")
 	private void closeRefreshScheduler(final boolean cancelled) throws InterruptedException {
 		ScheduledExecutorService executor = scheduler.unwrap();
+		boolean selfClose = Threads.isCurrent(runningThread);
 		if (cancelled) {
-			executor.close();
+			if (selfClose) {
+				executor.shutdown();
+			} else {
+				executor.close();
+			}
 		} else {
 			List<Runnable> remaining = executor.shutdownNow();
 			logger.warn("[{}] Scheduler closed with {} remaining tasks.", name, remaining.size());
 			long timeoutMillis = terminationTimeout.toMillis();
-			if (timeoutMillis > 0) {
+			if (timeoutMillis > 0 && !selfClose) {
 				executor.awaitTermination(timeoutMillis, TimeUnit.MILLISECONDS);
 			}
 		}
@@ -393,6 +404,7 @@ public class ReschedulingTask implements AutoCloseable {
 			logger.debug(skipExecutionMessage(previous), name);
 			return;
 		}
+		runningThread = Thread.currentThread();
 		ScheduledFuture<?> tracked = scheduledTask.get();
 		try {
 			if (ExecutionWrapper.EMPTY != executionWrapper) {
@@ -405,6 +417,7 @@ public class ReschedulingTask implements AutoCloseable {
 		} finally {
 			// the refresh has finished, even though its scheduler future is not done yet
 			scheduledTask.compareAndSet(tracked, null);
+			runningThread = null;
 			State previousState = state.getAndUpdate(State::finish);
 			if (State.ENABLED_RUNNING == previousState) {
 				scheduleNext();
