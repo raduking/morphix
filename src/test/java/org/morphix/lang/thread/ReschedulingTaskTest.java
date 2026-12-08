@@ -1692,6 +1692,58 @@ class ReschedulingTaskTest {
 
 		@Test
 		@SuppressWarnings("resource")
+		void shouldPreserveNewerFutureWhenCallbackRunsBeforePublication() throws Exception {
+			CountDownLatch firstSchedulingStarted = new CountDownLatch(1);
+			CountDownLatch finishFirstScheduling = new CountDownLatch(1);
+			AtomicReference<Runnable> callback = new AtomicReference<>();
+
+			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
+			ScheduledFuture<?> firstFuture = mock(ScheduledFuture.class);
+			ScheduledFuture<?> nextFuture = mock(ScheduledFuture.class);
+			doReturn(true).when(firstFuture).cancel(anyBoolean());
+			doReturn(true).when(nextFuture).cancel(anyBoolean());
+			doAnswer(invocation -> {
+				callback.set(invocation.getArgument(0));
+				firstSchedulingStarted.countDown();
+				assertThat(finishFirstScheduling.await(5, TimeUnit.SECONDS), is(true));
+				return firstFuture;
+			}).doReturn(nextFuture).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+
+			AtomicInteger executions = new AtomicInteger();
+			ReschedulingTask task = ReschedulingTask.builder()
+					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
+					.task(executions::incrementAndGet)
+					.nextDelay(DELAY)
+					.build();
+
+			try (task; var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+				try {
+					Future<Boolean> enabling = workers.submit(task::enable);
+					assertThat(firstSchedulingStarted.await(5, TimeUnit.SECONDS), is(true));
+
+					// Complete the callback and its successor submission before the original future is published.
+					workers.submit(callback.get()).get(5, TimeUnit.SECONDS);
+					assertThat(executions.get(), is(2));
+					assertThat(task.isScheduled(), is(true));
+
+					finishFirstScheduling.countDown();
+					assertThat(enabling.get(5, TimeUnit.SECONDS), is(true));
+					assertThat(task.isEnabled(), is(true));
+
+					verify(scheduledExecutor, times(2)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+					verify(nextFuture, never()).cancel(anyBoolean());
+
+					assertThat(task.disable(), is(true));
+					verify(nextFuture).cancel(anyBoolean());
+					assertThat(task.isNotScheduled(), is(true));
+				} finally {
+					finishFirstScheduling.countDown();
+				}
+			}
+		}
+
+		@Test
+		@SuppressWarnings("resource")
 		void shouldNotCancelCurrentFutureDuringNormalRescheduling() {
 			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
 			ScheduledFuture<?> first = mock(ScheduledFuture.class);
