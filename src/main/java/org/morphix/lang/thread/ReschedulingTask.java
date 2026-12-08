@@ -20,6 +20,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -90,6 +91,51 @@ public class ReschedulingTask implements AutoCloseable {
 		CLOSED;
 
 		/**
+		 * Three low bits encode the five lifecycle states; the remaining bits encode the activation generation.
+		 */
+		private static final int STATE_BITS = 3;
+
+		/**
+		 * Mask for the lifecycle state.
+		 */
+		private static final long STATE_MASK = (1L << STATE_BITS) - 1;
+
+		/**
+		 * Cached enum constants to avoid allocating an array on each state read.
+		 */
+		private static final State[] VALUES = values();
+
+		/**
+		 * Encodes this state together with an activation generation.
+		 *
+		 * @param generation the activation generation
+		 * @return the encoded state
+		 */
+		long encode(final long generation) {
+			return (generation << STATE_BITS) | ordinal();
+		}
+
+		/**
+		 * Decodes the lifecycle state.
+		 *
+		 * @param value the encoded state
+		 * @return the lifecycle state
+		 */
+		static State of(final long value) {
+			return VALUES[(int) (value & STATE_MASK)];
+		}
+
+		/**
+		 * Decodes the activation generation.
+		 *
+		 * @param value the encoded state
+		 * @return the activation generation
+		 */
+		static long generation(final long value) {
+			return value >>> STATE_BITS;
+		}
+
+		/**
 		 * Returns whether this state allows execution or rescheduling.
 		 *
 		 * @return true if enabled, false otherwise
@@ -108,41 +154,45 @@ public class ReschedulingTask implements AutoCloseable {
 		}
 
 		/**
-		 * Returns the enabled state, preserving execution ownership and terminal closure.
+		 * Returns the enabled state, preserving execution ownership, generation and terminal closure.
 		 *
-		 * @return the resulting state
+		 * @param current the encoded state
+		 * @return the resulting encoded state
 		 */
-		State enable() {
-			return switch (this) {
-				case DISABLED -> ENABLED;
-				case DISABLED_RUNNING -> ENABLED_RUNNING;
-				default -> this;
+		static long enable(final long current) {
+			return switch (of(current)) {
+				case DISABLED -> ENABLED.encode(generation(current));
+				case DISABLED_RUNNING -> ENABLED_RUNNING.encode(generation(current));
+				default -> current;
 			};
 		}
 
 		/**
-		 * Returns the disabled state, preserving execution ownership and terminal closure.
+		 * Returns the disabled state, preserving execution ownership and terminal closure. Advances the generation to
+		 * invalidate callbacks belonging to the previous activation.
 		 *
-		 * @return the resulting state
+		 * @param current the encoded state
+		 * @return the resulting encoded state
 		 */
-		State disable() {
-			return switch (this) {
-				case ENABLED -> DISABLED;
-				case ENABLED_RUNNING -> DISABLED_RUNNING;
-				default -> this;
+		static long disable(final long current) {
+			return switch (of(current)) {
+				case ENABLED -> DISABLED.encode(generation(current) + 1);
+				case ENABLED_RUNNING -> DISABLED_RUNNING.encode(generation(current) + 1);
+				default -> current;
 			};
 		}
 
 		/**
-		 * Releases execution ownership, preserving the enabled or disabled lifecycle.
+		 * Releases execution ownership, preserving the enabled or disabled lifecycle and current generation.
 		 *
-		 * @return the resulting state
+		 * @param current the encoded state
+		 * @return the resulting encoded state
 		 */
-		State finish() {
-			return switch (this) {
-				case ENABLED_RUNNING -> ENABLED;
-				case DISABLED_RUNNING -> DISABLED;
-				default -> this;
+		static long finish(final long current) {
+			return switch (of(current)) {
+				case ENABLED_RUNNING -> ENABLED.encode(generation(current));
+				case DISABLED_RUNNING -> DISABLED.encode(generation(current));
+				default -> current;
 			};
 		}
 	}
@@ -260,9 +310,10 @@ public class ReschedulingTask implements AutoCloseable {
 	private final Duration terminationTimeout;
 
 	/**
-	 * Atomic lifecycle state. Only enabled tasks execute or reschedule themselves, and closing is permanent.
+	 * Atomic lifecycle state and activation generation. Updating them together prevents an obsolete callback from acquiring
+	 * execution ownership after a disable and subsequent enable.
 	 */
-	private final AtomicReference<State> state = new AtomicReference<>(State.DISABLED);
+	private final AtomicLong state = new AtomicLong(State.DISABLED.encode(0));
 
 	/**
 	 * Atomic reference to the currently scheduled task. This allows for safe cancellation and rescheduling across threads.
@@ -272,7 +323,7 @@ public class ReschedulingTask implements AutoCloseable {
 	/**
 	 * Thread executing the refresh, used to avoid waiting for its own termination when closing.
 	 */
-	private volatile Thread runningThread;
+	private Thread runningThread;
 
 	/**
 	 * Constructor with builder.
@@ -328,7 +379,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 */
 	@Override
 	public void close() throws Exception {
-		state.set(State.CLOSED);
+		state.set(State.CLOSED.encode(0));
 		boolean cancelled = cancelScheduledTask();
 		scheduler.closeIfManaged(() -> closeRefreshScheduler(cancelled));
 	}
@@ -398,12 +449,15 @@ public class ReschedulingTask implements AutoCloseable {
 
 	/**
 	 * Executes the refresh task and schedules the next execution. If the task is disabled, it will skip execution and
-	 * rescheduling.
+	 * rescheduling. The callback generation and lifecycle state must both match when claiming execution ownership.
+	 *
+	 * @param generation the activation generation
 	 */
-	private void execute() {
-		State previous = state.compareAndExchange(State.ENABLED, State.ENABLED_RUNNING);
-		if (State.ENABLED != previous) {
-			logger.debug(skipExecutionMessage(previous), name);
+	private void execute(final long generation) {
+		long expected = State.ENABLED.encode(generation);
+		long previous = state.compareAndExchange(expected, State.ENABLED_RUNNING.encode(generation));
+		if (expected != previous) {
+			logger.debug(skipExecutionMessage(previous, generation), name);
 			return;
 		}
 		runningThread = Thread.currentThread();
@@ -420,7 +474,7 @@ public class ReschedulingTask implements AutoCloseable {
 			// the refresh has finished, even though its scheduler future is not done yet
 			scheduledTask.compareAndSet(tracked, null);
 			runningThread = null;
-			State previousState = state.getAndUpdate(State::finish);
+			State previousState = State.of(state.getAndUpdate(State::finish));
 			if (State.ENABLED_RUNNING == previousState) {
 				scheduleNext();
 			} else {
@@ -432,11 +486,16 @@ public class ReschedulingTask implements AutoCloseable {
 	/**
 	 * Returns a message indicating why the execution was skipped based on the previous state of the task.
 	 *
-	 * @param previous the previous state of the task
+	 * @param previous the previous encoded state of the task
+	 * @param generation the callback generation
 	 * @return a message indicating why the execution was skipped
 	 */
-	private static String skipExecutionMessage(final State previous) {
-		return switch (previous) {
+	private static String skipExecutionMessage(final long previous, final long generation) {
+		State previousState = State.of(previous);
+		if (previousState.isEnabled() && State.generation(previous) != generation) {
+			return "[{}] Obsolete callback, skipping execution.";
+		}
+		return switch (previousState) {
 			case CLOSED -> "[{}] Scheduler is closed, skipping execution.";
 			case ENABLED_RUNNING -> "[{}] Task is already running, skipping execution.";
 			case DISABLED_RUNNING -> "[{}] Scheduler is disabled and task is still running, skipping execution.";
@@ -452,7 +511,8 @@ public class ReschedulingTask implements AutoCloseable {
 	 */
 	@SuppressWarnings("resource")
 	private void scheduleNext() {
-		if (isDisabled()) {
+		long current = state.get();
+		if (State.of(current).isDisabled()) {
 			logger.debug("[{}] Scheduler is disabled, skipping scheduling next execution.", name);
 			return;
 		}
@@ -460,7 +520,8 @@ public class ReschedulingTask implements AutoCloseable {
 		logger.debug("[{}] Scheduling next execution in {}ms.", name, delay.toMillis());
 		ScheduledExecutorService executor = scheduler.unwrap();
 		ScheduledFuture<?> previous = scheduledTask.get();
-		ScheduledFuture<?> newTask = executor.schedule(this::execute, delay.toMillis(), TimeUnit.MILLISECONDS);
+		long generation = State.generation(current);
+		ScheduledFuture<?> newTask = executor.schedule(() -> execute(generation), delay.toMillis(), TimeUnit.MILLISECONDS);
 		if (isDisabled()) {
 			logger.debug("[{}] Task was disabled during scheduling. Cancelling immediate orphan.", name);
 			cancel(newTask);
@@ -517,7 +578,8 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @throws IllegalStateException if the task has been closed
 	 */
 	public boolean enable() {
-		State previous = state.getAndUpdate(State::enable);
+		long previousValue = state.getAndUpdate(State::enable);
+		State previous = State.of(previousValue);
 		if (State.CLOSED == previous) {
 			throw new IllegalStateException("Cannot enable a closed rescheduling task");
 		}
@@ -526,7 +588,7 @@ public class ReschedulingTask implements AutoCloseable {
 		}
 		logger.debug("[{}] Enabling rescheduling task.", name);
 		if (State.DISABLED == previous) {
-			execute();
+			execute(State.generation(previousValue));
 		}
 		return true;
 	}
@@ -537,7 +599,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if the task was disabled, false if it was already disabled
 	 */
 	public boolean disable() {
-		State previous = state.getAndUpdate(State::disable);
+		State previous = State.of(state.getAndUpdate(State::disable));
 		if (previous.isDisabled()) {
 			return false;
 		}
@@ -566,7 +628,7 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @return true if enabled, false if disabled
 	 */
 	public boolean isEnabled() {
-		return state.get().isEnabled();
+		return State.of(state.get()).isEnabled();
 	}
 
 	/**
