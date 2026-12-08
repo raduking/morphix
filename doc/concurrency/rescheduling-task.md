@@ -164,6 +164,33 @@ A refresh that has already acquired ownership is allowed to finish even if the g
 
 The tracked scheduled future remains a separate atomic reference; packing the lifecycle and generation does not make future publication or cancellation atomic with lifecycle transitions.
 
+#### Generation capacity and wraparound
+
+With three bits reserved for the lifecycle state, an `AtomicLong` provides 61 generation bits. An `AtomicInteger` would provide 29 generation bits with the same encoding scheme.
+
+| Property | AtomicInteger (reference) | AtomicLong (current implementation) |
+| --- | ---: | ---: |
+| Total bits | 32 | 64 |
+| Lifecycle state bits | 3 | 3 |
+| Generation bits | 29 | 61 |
+| Maximum generation | 536,870,911 | 2,305,843,009,213,693,951 |
+| Increments until wraparound | 536,870,912 | 2,305,843,009,213,693,952 |
+
+Starting at generation zero, the approximate time until the generation wraps around is:
+
+| Successful disables per second | AtomicInteger | AtomicLong |
+| ---: | ---: | ---: |
+| 1 | 17 years | 73 billion years |
+| 100 | 62 days | 731 million years |
+| 1,000 | 6.2 days | 73 million years |
+| 1,000,000 | 8.9 minutes | 73,000 years |
+
+These estimates assume a sustained rate of successful disable operations and 365.25 days per year. The generation advances only when an enabled task is successfully disabled, not on every refresh or scheduling operation. Each increment therefore requires a preceding activation.
+
+Wraparound is not itself a failure: it creates a potential identity collision only if a stale callback survives an entire generation cycle and attempts to execute when its generation is current again.
+
+An `AtomicInteger` could be sufficient for many practical workloads, but `AtomicLong` makes generation reuse practically impossible without requiring an additional atomic variable or explicit lock. Atomic operations on 64-bit values generally have comparable costs on modern 64-bit processors, although actual performance is platform-dependent. The wider representation is chosen primarily as a safety margin.
+
 #### Regression test
 
 `shouldIgnoreObsoleteCallbackAfterReenableWhenCancellationFails` simulates failed cancellation, re-enables the task, then invokes the obsolete callback. The callback must not execute a third refresh, schedule another future or disturb the current activation.
