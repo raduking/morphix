@@ -1722,6 +1722,59 @@ class ReschedulingTaskTest {
 
 		@Test
 		@SuppressWarnings("resource")
+		void shouldKeepConcurrentEnableWhenPreviousDisableHasNotDetachedFuture() throws Exception {
+			CountDownLatch disablingStarted = new CountDownLatch(1);
+			CountDownLatch finishDisabling = new CountDownLatch(1);
+
+			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
+			ScheduledFuture<?> firstFuture = mock(ScheduledFuture.class);
+			ScheduledFuture<?> nextFuture = mock(ScheduledFuture.class);
+			doReturn(firstFuture).doReturn(nextFuture).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+			doReturn(true).when(firstFuture).cancel(anyBoolean());
+			doReturn(true).when(nextFuture).cancel(anyBoolean());
+
+			LoggerAdapter logger = mock(LoggerAdapter.class);
+			doAnswer(invocation -> {
+				disablingStarted.countDown();
+				assertThat(finishDisabling.await(5, TimeUnit.SECONDS), is(true));
+				return null;
+			}).when(logger).debug("[{}] Disabling rescheduling task.", TASK_NAME);
+
+			ReschedulingTask task = ReschedulingTask.builder()
+					.name(TASK_NAME)
+					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
+					.task(Runnables.doNothing())
+					.nextDelay(Duration.ofHours(1))
+					.logger(logger)
+					.build();
+
+			try (task; var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+				try {
+					assertThat(task.enable(), is(true));
+					Future<Boolean> disabling = workers.submit(task::disable);
+					assertThat(disablingStarted.await(5, TimeUnit.SECONDS), is(true));
+					assertThat(task.isDisabled(), is(true));
+
+					// Complete the new activation before the earlier disable detaches its future.
+					Future<Boolean> enabling = workers.submit(task::enable);
+					assertThat(enabling.get(5, TimeUnit.SECONDS), is(true));
+					assertThat(task.isScheduled(), is(true));
+
+					finishDisabling.countDown();
+					assertThat(disabling.get(5, TimeUnit.SECONDS), is(true));
+
+					assertThat(task.isEnabled(), is(true));
+					assertThat(task.isScheduled(), is(true));
+					verify(scheduledExecutor, times(2)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+					verify(nextFuture, never()).cancel(anyBoolean());
+				} finally {
+					finishDisabling.countDown();
+				}
+			}
+		}
+
+		@Test
+		@SuppressWarnings("resource")
 		void shouldKeepConcurrentEnableWhenPreviousDisableFinishesCancellation() throws Exception {
 			CountDownLatch cancellationStarted = new CountDownLatch(1);
 			CountDownLatch finishCancellation = new CountDownLatch(1);

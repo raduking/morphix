@@ -350,18 +350,21 @@ public class ReschedulingTask implements AutoCloseable {
 	}
 
 	/**
-	 * Attempts to cancel the currently scheduled task, if any. It uses the provided retry strategy to handle cancellation
-	 * failures. If there is no task to cancel or if the task is already done, it returns true. Otherwise, it returns the
-	 * result of the cancellation attempt.
+	 * Attempts to cancel the currently scheduled task while disabled or closed. Reads the future before checking the state,
+	 * so a concurrent enable cannot cause this cancellation to detach a newly published future. If the future changes
+	 * before detachment, retries both the future read and the state check.
 	 *
-	 * @return true if the task was successfully cancelled or there was no task to cancel, false if cancellation failed
+	 * @return true if cancellation succeeded or no cancellation was necessary, false if cancellation failed
 	 */
 	private boolean cancelScheduledTask() {
-		ScheduledFuture<?> taskToCancel = scheduledTask.getAndSet(null);
-		if (null != taskToCancel) {
-			return cancel(taskToCancel);
-		}
-		return true;
+		ScheduledFuture<?> taskToCancel;
+		do {
+			taskToCancel = scheduledTask.get();
+			if (null == taskToCancel || isEnabled()) {
+				return true;
+			}
+		} while (!scheduledTask.compareAndSet(taskToCancel, null));
+		return cancel(taskToCancel);
 	}
 
 	/**
