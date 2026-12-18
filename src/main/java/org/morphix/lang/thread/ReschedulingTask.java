@@ -251,6 +251,16 @@ public class ReschedulingTask implements AutoCloseable {
 	}
 
 	/**
+	 * Immutable snapshot of the tracked future. Each update uses a distinct snapshot, including when the future is null, so
+	 * reference comparisons detect intervening publication and detachment.
+	 *
+	 * @param future the tracked future, or null when no future is tracked
+	 */
+	private record ScheduledTask(ScheduledFuture<?> future) {
+		// empty
+	}
+
+	/**
 	 * Name of the task, used for logging and identification.
 	 */
 	private final String name;
@@ -316,15 +326,6 @@ public class ReschedulingTask implements AutoCloseable {
 	private final AtomicLong state = new AtomicLong(State.DISABLED.encode(0));
 
 	/**
-	 * Immutable snapshot of the tracked future. Each update uses a distinct snapshot, including when the future is null, so
-	 * reference comparisons detect intervening publication and detachment.
-	 *
-	 * @param future the tracked future, or null when no future is tracked
-	 */
-	private record ScheduledTask(ScheduledFuture<?> future) {
-	}
-
-	/**
 	 * Atomic reference to the current scheduling snapshot. Snapshot identity prevents the ABA (A-B-A) publication race.
 	 */
 	private final AtomicReference<ScheduledTask> scheduledTask = new AtomicReference<>(new ScheduledTask(null));
@@ -342,19 +343,17 @@ public class ReschedulingTask implements AutoCloseable {
 	private ReschedulingTask(final Builder builder) {
 		this.refreshTask = Objects.requireNonNull(builder.refreshTask, "refreshTask must not be null");
 		this.nextDelaySupplier = Objects.requireNonNull(builder.nextDelaySupplier, "nextDelaySupplier must not be null");
-
+		this.interruptOnCancel = builder.interruptOnCancel;
+		// these will use defaults when null
 		this.name = Nullables.nonNullOrDefault(builder.name, () -> "rescheduling-task-" + System.identityHashCode(this));
 		this.logger = Nullables.nonNullOrDefault(builder.logger, LoggerAdapter::none);
-
 		this.scheduler = Nullables.nonNullOrDefault(builder.scheduler, () -> ScopedResource.managed(Default.scheduler()));
 		this.executionWrapper = Nullables.nonNullOrDefault(builder.executionWrapper, ExecutionWrapper::identity);
-
 		this.minDelay = Nullables.nonNullOrDefault(builder.minDelay, () -> Default.MIN_DELAY);
 		if (minDelay.isNegative() || minDelay.isZero()) {
 			throw new IllegalArgumentException("minDelay must be positive");
 		}
 		this.taskCancelRetry = Nullables.nonNullOrDefault(builder.taskCancelRetry, Retry::noRetry);
-		this.interruptOnCancel = builder.interruptOnCancel;
 		this.terminationTimeout = Nullables.nonNullOrDefault(builder.terminationTimeout, () -> Default.TERMINATION_TIMEOUT);
 		if (terminationTimeout.isNegative()) {
 			throw new IllegalArgumentException("terminationTimeout must be greater than or equal to zero");
