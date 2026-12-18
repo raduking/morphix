@@ -1789,6 +1789,81 @@ class ReschedulingTaskTest {
 
 		@Test
 		@SuppressWarnings("resource")
+		void shouldPreserveSuccessorWhenFutureReferenceReturnsToNullDuringPublication() throws Exception {
+			CountDownLatch firstSchedulingStarted = new CountDownLatch(1);
+			CountDownLatch finishFirstScheduling = new CountDownLatch(1);
+			CountDownLatch thirdSchedulingStarted = new CountDownLatch(1);
+			CountDownLatch finishThirdScheduling = new CountDownLatch(1);
+			AtomicReference<Runnable> firstCallback = new AtomicReference<>();
+			AtomicReference<Runnable> secondCallback = new AtomicReference<>();
+
+			ScheduledExecutorService scheduledExecutor = mock(ScheduledExecutorService.class);
+			ScheduledFuture<?> firstFuture = mock(ScheduledFuture.class);
+			ScheduledFuture<?> secondFuture = mock(ScheduledFuture.class);
+			ScheduledFuture<?> thirdFuture = mock(ScheduledFuture.class);
+			doReturn(true).when(thirdFuture).cancel(anyBoolean());
+
+			doAnswer(invocation -> {
+				firstCallback.set(invocation.getArgument(0));
+				firstSchedulingStarted.countDown();
+				assertThat(finishFirstScheduling.await(5, TimeUnit.SECONDS), is(true));
+				return firstFuture;
+			}).doAnswer(invocation -> {
+				secondCallback.set(invocation.getArgument(0));
+				return secondFuture;
+			}).doAnswer(invocation -> {
+				thirdSchedulingStarted.countDown();
+				assertThat(finishThirdScheduling.await(5, TimeUnit.SECONDS), is(true));
+				return thirdFuture;
+			}).when(scheduledExecutor).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+
+			AtomicInteger executions = new AtomicInteger();
+			ReschedulingTask task = ReschedulingTask.builder()
+					.scheduler(ScopedResource.unmanaged(scheduledExecutor))
+					.task(executions::incrementAndGet)
+					.nextDelay(DELAY)
+					.build();
+
+			try (task; var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+				try {
+					Future<Boolean> enabling = workers.submit(task::enable);
+					assertThat(firstSchedulingStarted.await(5, TimeUnit.SECONDS), is(true));
+
+					// Publish the second future while the first submission has not returned.
+					workers.submit(firstCallback.get()).get(5, TimeUnit.SECONDS);
+					doReturn(true).when(firstFuture).isDone();
+					assertThat(task.isScheduled(), is(true));
+
+					// The second callback detaches its future and starts submitting the third.
+					Future<?> executing = workers.submit(secondCallback.get());
+					assertThat(thirdSchedulingStarted.await(5, TimeUnit.SECONDS), is(true));
+					assertThat(task.isNotScheduled(), is(true));
+
+					// The reference has changed from null to the second future and back to null.
+					finishFirstScheduling.countDown();
+					assertThat(enabling.get(5, TimeUnit.SECONDS), is(true));
+
+					// The third future must survive publication of the obsolete first future.
+					finishThirdScheduling.countDown();
+					executing.get(5, TimeUnit.SECONDS);
+					doReturn(true).when(secondFuture).isDone();
+
+					assertThat(executions.get(), is(3));
+					verify(scheduledExecutor, times(3)).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+					verify(thirdFuture, never()).cancel(anyBoolean());
+					assertThat(task.isScheduled(), is(true));
+
+					assertThat(task.disable(), is(true));
+					verify(thirdFuture).cancel(anyBoolean());
+				} finally {
+					finishFirstScheduling.countDown();
+					finishThirdScheduling.countDown();
+				}
+			}
+		}
+
+		@Test
+		@SuppressWarnings("resource")
 		void shouldPreserveNewerFutureWhenCallbackRunsBeforePublication() throws Exception {
 			CountDownLatch firstSchedulingStarted = new CountDownLatch(1);
 			CountDownLatch finishFirstScheduling = new CountDownLatch(1);
