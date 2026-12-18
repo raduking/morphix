@@ -257,7 +257,15 @@ public class ReschedulingTask implements AutoCloseable {
 	 * @param future the tracked future, or null when no future is tracked
 	 */
 	private record ScheduledTask(ScheduledFuture<?> future) {
-		// empty
+
+		/**
+		 * Creates a new scheduled task.
+		 *
+		 * @return a new scheduled task
+		 */
+		static ScheduledTask create() {
+			return new ScheduledTask(null);
+		}
 	}
 
 	/**
@@ -328,7 +336,7 @@ public class ReschedulingTask implements AutoCloseable {
 	/**
 	 * Atomic reference to the current scheduling snapshot. Snapshot identity prevents the ABA (A-B-A) publication race.
 	 */
-	private final AtomicReference<ScheduledTask> scheduledTask = new AtomicReference<>(new ScheduledTask(null));
+	private final AtomicReference<ScheduledTask> scheduledTask = new AtomicReference<>(ScheduledTask.create());
 
 	/**
 	 * Thread executing the refresh, used to avoid waiting for its own termination when closing.
@@ -435,7 +443,7 @@ public class ReschedulingTask implements AutoCloseable {
 			if (null == taskToCancel.future() || isEnabled()) {
 				return true;
 			}
-		} while (!scheduledTask.compareAndSet(taskToCancel, new ScheduledTask(null)));
+		} while (!scheduledTask.compareAndSet(taskToCancel, ScheduledTask.create()));
 		return cancel(taskToCancel.future());
 	}
 
@@ -481,7 +489,7 @@ public class ReschedulingTask implements AutoCloseable {
 		} finally {
 			// the refresh has finished, even though its scheduler future is not done yet
 			if (null != tracked.future()) {
-				scheduledTask.compareAndSet(tracked, new ScheduledTask(null));
+				scheduledTask.compareAndSet(tracked, ScheduledTask.create());
 			}
 			runningThread = null;
 			State previousState = State.of(state.getAndUpdate(State::finish));
@@ -574,7 +582,7 @@ public class ReschedulingTask implements AutoCloseable {
 			return;
 		}
 		logger.debug("[{}] Task was disabled during scheduling.", name);
-		if (scheduledTask.compareAndSet(published, new ScheduledTask(null))) {
+		if (scheduledTask.compareAndSet(published, ScheduledTask.create())) {
 			logger.debug("[{}] Cancelling orphaned task.", name);
 			cancel(published.future());
 		} else {
